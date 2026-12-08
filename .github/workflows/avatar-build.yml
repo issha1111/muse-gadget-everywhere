@@ -84,7 +84,7 @@ jobs:
           fi
           CERT_INFO="$("$APKSIGNER" verify --print-certs "$APK")"
           echo "$CERT_INFO"
-          CERT_SHA256="$(printf '%s\n' "$CERT_INFO" | awk -F': ' '/certificate SHA-256 digest:/ {print $2; exit}')"
+          CERT_SHA256="$(printf '%s\n' "$CERT_INFO" | awk -F': ' '/certificate SHA-256 digest:/ {print $NF; exit}')"
           if [ -z "$CERT_SHA256" ]; then
             echo "::error::Failed to extract Signer #1 certificate SHA-256 digest"
             exit 1
