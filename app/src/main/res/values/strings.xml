@@ -198,4 +198,30 @@
     <string name="settings_mqtt_help">Optional. Connect to your broker. Publishing stays off unless you enable it below.</string>
     <string name="settings_privacy_help">Keep these off until you need them. Camera and microphone still require Android permission and a visible screen.</string>
     <string name="settings_save_failed">Settings could not be saved. Please try again.</string>
+
+    <!-- AvatarActivity: resident home screen and asset import. -->
+    <string name="avatar_content_description">Avatar display</string>
+    <string name="avatar_menu_button">Menu</string>
+    <string name="avatar_menu_title">Avatar menu</string>
+    <string name="avatar_menu_controls">Open controls</string>
+    <string name="avatar_menu_import">Import avatar assets</string>
+    <string name="avatar_conversation_placeholder">Conversation mode (coming soon)</string>
+    <string name="avatar_unpaired_prompt">Pair this device with Muse to start the resident service.</string>
+    <string name="avatar_pair_button">Pair with Muse</string>
+    <string name="avatar_import_unavailable">No file picker is available on this device.</string>
+    <string name="avatar_import_unnamed_file">Selected file</string>
+    <string name="avatar_import_pick_role_title">Assign role for %1$s</string>
+    <string name="avatar_import_skip">Skip</string>
+    <string name="avatar_role_idle">Idle (idle)</string>
+    <string name="avatar_role_listening">Listening (listening)</string>
+    <string name="avatar_role_thinking">Thinking (thinking)</string>
+    <string name="avatar_role_speaking">Speaking (speaking)</string>
+    <string name="avatar_role_still">Still image (still)</string>
+    <string name="avatar_import_working">Importing avatar assets…</string>
+    <string name="avatar_import_done">Imported avatar assets: %1$d</string>
+    <string name="avatar_import_done_partial">Imported: %1$d (skipped: %2$d)</string>
+    <string name="avatar_import_too_large">Skipped: file exceeds the 64 MB limit.</string>
+    <string name="avatar_import_unsupported">Only MP4, JPEG, and PNG files are supported.</string>
+    <string name="avatar_import_failed">Could not import the selected file.</string>
+    <string name="avatar_import_none">No assets were imported.</string>
 </resources>
