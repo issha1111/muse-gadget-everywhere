@@ -1,0 +1,150 @@
+name: avatar-build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - '.github/workflows/avatar-build.yml'
+
+concurrency:
+  group: avatar-build
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-universal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      # Required only to create/update the avatar-latest GitHub Release.
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # Chaquopy builds against the exact minor on PATH (universal = Python 3.11).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Runners already ship an SDK; just point at it and accept
+      # licenses. (android-actions/setup-android is broken against
+      # current cmdline-tools — it wants the obsolete `tools` package.)
+      # AGP downloads platform/build-tools 35 itself on first build.
+      - name: Android SDK
+        run: |
+          mkdir -p "$HOME/.android"
+          echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
+          yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1 || true
+
+      - uses: gradle/actions/setup-gradle@v3
+
+      # TODO: To make signing permanent (GitHub Actions caches expire after 7 days
+      # without access or under LRU eviction), base64-encode a persistent debug
+      # keystore, store it in the repository secret AVATAR_DEBUG_KEYSTORE_BASE64,
+      # and replace this actions/cache step with decoding that secret into
+      # "$HOME/.android/debug.keystore" (plus verifying against an expected SHA-256).
+      - name: Cache debug keystore
+        id: keystore-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: avatar-debug-keystore-v1
+
+      - name: Build universal debug APK and lint
+        run: ./gradlew -PmodernRuntime=false :app:assembleDebug :app:lintDebug --no-daemon
+
+      - name: Verify APK signature and print certificate SHA-256
+        id: cert
+        env:
+          KEYSTORE_CACHE_HIT: ${{ steps.keystore-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          CERT_INFO="$("$APKSIGNER" verify --print-certs "$APK")"
+          echo "$CERT_INFO"
+          CERT_SHA256="$(printf '%s\n' "$CERT_INFO" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {print $2; exit}')"
+          if [ -z "$CERT_SHA256" ]; then
+            echo "::error::Failed to extract Signer #1 certificate SHA-256 digest"
+            exit 1
+          fi
+          CACHE_STATUS="${KEYSTORE_CACHE_HIT:-false}"
+          echo "sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
+          echo "cache_status=$CACHE_STATUS" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Avatar Debug APK Signing Info"
+            echo "- **Keystore cache hit**: \`$CACHE_STATUS\` (key: \`avatar-debug-keystore-v1\`)"
+            echo "- **Signer #1 SHA-256**: \`$CERT_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package universal debug APK and checksum
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/avatar-universal.apk
+          cd dist
+          sha256sum avatar-universal.apk > SHA256SUMS
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: avatar-universal-debug
+          path: |
+            dist/avatar-universal.apk
+            dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish avatar-latest Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CERT_SHA256: ${{ steps.cert.outputs.sha256 }}
+          KEYSTORE_CACHE_HIT: ${{ steps.cert.outputs.cache_status }}
+        run: |
+          set -euo pipefail
+          TAG="avatar-latest"
+          APK_SHA256="$(awk '{print $1}' dist/SHA256SUMS)"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          NOTES="$(cat <<EOF
+          Automated universal debug build for Muse Gadget Avatar.
+
+          - **Commit**: \`${GITHUB_SHA}\`
+          - **Workflow run**: #${GITHUB_RUN_NUMBER} (${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})
+          - **Built at**: ${BUILD_TIME}
+          - **APK SHA-256**: \`${APK_SHA256}\`
+          - **Signing cert SHA-256**: \`${CERT_SHA256}\`
+          - **Keystore cache hit**: \`${KEYSTORE_CACHE_HIT}\`
+          EOF
+          )"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/avatar-universal.apk dist/SHA256SUMS --clobber
+            gh release edit "$TAG" --title "Avatar latest" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist/avatar-universal.apk dist/SHA256SUMS \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --title "Avatar latest" \
+              --notes "$NOTES"
+          fi
