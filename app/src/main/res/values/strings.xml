@@ -205,7 +205,8 @@
     <string name="avatar_menu_title">Avatar menu</string>
     <string name="avatar_menu_controls">Open controls</string>
     <string name="avatar_menu_import">Import avatar assets</string>
-    <string name="avatar_conversation_placeholder">Conversation mode (coming soon)</string>
+    <string name="avatar_conversation_start">Start conversation mode</string>
+    <string name="avatar_conversation_stop">Stop conversation mode</string>
     <string name="avatar_unpaired_prompt">Pair this device with Muse to start the resident service.</string>
     <string name="avatar_pair_button">Pair with Muse</string>
     <string name="avatar_import_unavailable">No file picker is available on this device.</string>
@@ -224,4 +225,27 @@
     <string name="avatar_import_unsupported">Only MP4, JPEG, and PNG files are supported.</string>
     <string name="avatar_import_failed">Could not import the selected file.</string>
     <string name="avatar_import_none">No assets were imported.</string>
+
+    <!-- Conversation mode (M3): foreground service, overlays, messages, diagnostics. -->
+    <string name="conv_notif_channel">Conversation mode</string>
+    <string name="conv_notif_stop">Stop</string>
+    <string name="conv_state_off">Conversation mode off</string>
+    <string name="conv_state_listening">Listening…</string>
+    <string name="conv_state_thinking">Thinking…</string>
+    <string name="conv_state_speaking">Speaking…</string>
+    <string name="conv_state_recovering">Reconnecting voice recognition…</string>
+    <string name="conv_state_suspended">Paused while another screen is open</string>
+    <string name="conv_thinking_1">.</string>
+    <string name="conv_thinking_2">..</string>
+    <string name="conv_thinking_3">…</string>
+    <string name="conv_msg_service_not_ready">Start the gadget service before enabling conversation mode.</string>
+    <string name="conv_msg_forwarding_off">Muse forwarding is off. Enable it in Settings to use conversation mode.</string>
+    <string name="conv_msg_no_reply">No reply received; resuming listening.</string>
+    <string name="conv_msg_send_failed">Could not send voice message; retrying…</string>
+    <string name="conv_msg_unrecoverable_error">Conversation mode stopped (speech error %1$d).</string>
+    <string name="conv_msg_too_many_errors">Speech recognition is unstable; conversation mode stopped (error %1$d).</string>
+    <string name="conv_msg_idle_timeout">Conversation mode stopped automatically after inactivity.</string>
+    <string name="conv_msg_start_failed">Could not start conversation service.</string>
+    <string name="conv_diag_title">Conversation diagnostics</string>
+    <string name="conv_diag_reset">Reset stats</string>
 </resources>

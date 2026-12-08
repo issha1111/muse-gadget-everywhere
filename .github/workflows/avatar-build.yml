@@ -67,8 +67,8 @@ jobs:
           path: ~/.android/debug.keystore
           key: avatar-debug-keystore-v1
 
-      - name: Build universal debug APK and lint
-        run: ./gradlew -PmodernRuntime=false :app:assembleDebug :app:lintDebug --no-daemon
+      - name: Build universal debug APK, lint, and unit tests
+        run: ./gradlew -PmodernRuntime=false :app:assembleDebug :app:lintDebug :app:testDebugUnitTest --no-daemon
 
       - name: Verify APK signature and print certificate SHA-256
         id: cert

@@ -1,0 +1,388 @@
+package ai.muse.gadgeteverywhere
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.util.Log
+import org.json.JSONObject
+import java.util.EnumMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Android-bound controller that wires [ConversationMachine] effects to:
+ * - [SpeechRecognizer] (strictly on the main thread, destroy -> create every turn)
+ * - [Handler] timers on the main Looper
+ * - [LocalClient] `events.emit` with `source="conversation_mode"` and `reply_hint="speech.say"` (DESIGN §3.6)
+ * - [NativeMedia.speechObserver] for TTS start/done/error/stop notifications (DESIGN §4.3-1)
+ *
+ * Transcripts are never logged or stored in [ConversationStats].
+ */
+class ConversationController(
+    context: Context,
+    private val stats: ConversationStats,
+    private val onUiStateChanged: (UiState) -> Unit,
+    private val onBecameOff: () -> Unit,
+    private val languageTag: String = DEFAULT_LANGUAGE_TAG,
+    config: ConversationMachine.Config = ConversationMachine.Config(),
+) {
+    data class UiState(
+        val state: ConversationState = ConversationState.OFF,
+        val avatarState: AvatarState = AvatarState.IDLE,
+        val partialTranscript: String = "",
+        val rmsDb: Float = 0f,
+        val message: ConversationMessage? = null,
+        val messageErrorCode: Int? = null,
+        val messageSeq: Long = 0L,
+    ) {
+        val isActive: Boolean
+            get() = state != ConversationState.OFF
+    }
+
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val machine = ConversationMachine(config)
+    private val timers = EnumMap<ConversationTimer, Runnable>(ConversationTimer::class.java)
+
+    private var recognizer: SpeechRecognizer? = null
+    private var recognizerGeneration = 0L
+    private var sendGeneration = 0L
+    private var uiState = UiState()
+    private var released = false
+
+    private val speechObserver = object : NativeMedia.SpeechObserver {
+        override fun onStart(id: String, text: String) {
+            onMain {
+                if (!released) dispatch(ConversationEvent.TtsStart(id, text), "TtsStart")
+            }
+        }
+
+        override fun onDone(id: String) {
+            onMain {
+                if (!released) dispatch(ConversationEvent.TtsDone(id), "TtsDone")
+            }
+        }
+
+        override fun onError(id: String) {
+            onMain {
+                if (!released) dispatch(ConversationEvent.TtsError(id), "TtsError")
+            }
+        }
+
+        override fun onStop(id: String, interrupted: Boolean) {
+            onMain {
+                if (!released) dispatch(ConversationEvent.TtsStop(id, interrupted), "TtsStop")
+            }
+        }
+    }
+
+    val currentUiState: UiState
+        get() = uiState
+
+    fun toggleOn() = onMain {
+        if (released) return@onMain
+        val hasPerm = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val recogAvail = SpeechRecognizer.isRecognitionAvailable(appContext)
+        val hasBridge = DeviceBridge.current != null
+        val step = dispatch(
+            ConversationEvent.ToggleOn(
+                hasAudioPermission = hasPerm,
+                isRecognitionAvailable = recogAvail,
+                hasBridge = hasBridge,
+            ),
+            "ToggleOn",
+        )
+        if (step.state != ConversationState.OFF) {
+            NativeMedia.speechObserver = speechObserver
+        } else {
+            onBecameOff()
+        }
+    }
+
+    fun toggleOff() = onMain {
+        if (released) return@onMain
+        dispatch(ConversationEvent.ToggleOff, "ToggleOff")
+    }
+
+    fun notifyUserLeft() = onMain {
+        if (released) return@onMain
+        dispatch(ConversationEvent.UserLeft, "UserLeft")
+    }
+
+    fun notifyCovered() = onMain {
+        if (released) return@onMain
+        dispatch(ConversationEvent.Covered, "Covered")
+    }
+
+    fun notifyUncovered() = onMain {
+        if (released) return@onMain
+        dispatch(ConversationEvent.Uncovered, "Uncovered")
+    }
+
+    fun notifyDestroyed() = onMain {
+        if (released) return@onMain
+        dispatch(ConversationEvent.Destroyed, "Destroyed")
+    }
+
+    /** Force complete cleanup on service teardown. */
+    fun release() = onMain {
+        if (released) return@onMain
+        if (machine.state != ConversationState.OFF) {
+            dispatch(ConversationEvent.Destroyed, "Release")
+        } else {
+            teardownResources()
+        }
+        released = true
+    }
+
+    private fun dispatch(event: ConversationEvent, eventName: String): ConversationMachine.StepResult {
+        val nowMs = SystemClock.elapsedRealtime()
+        val step = machine.onEvent(event, nowMs)
+
+        if (step.recordedErrorCode != null) {
+            stats.recordError(nowMs, step.recordedErrorCode, eventName)
+        }
+        stats.recordTransition(nowMs, step.previousState, step.state, eventName)
+        if (step.previousState != step.state) {
+            // Log state transitions only; never log transcripts.
+            Log.d(TAG, "state ${step.previousState} -> ${step.state} ($eventName)")
+        }
+
+        var nextUi = uiState.copy(
+            state = step.state,
+            avatarState = step.state.avatarState,
+        )
+        if (step.state != ConversationState.LISTENING && step.state != ConversationState.SENDING) {
+            nextUi = nextUi.copy(partialTranscript = "", rmsDb = 0f)
+        } else if (step.previousState != step.state && step.state == ConversationState.LISTENING) {
+            nextUi = nextUi.copy(partialTranscript = "", rmsDb = 0f)
+        }
+
+        for (effect in step.effects) {
+            when (effect) {
+                ConversationEffect.StartRecognizer -> startRecognizer(nowMs)
+                ConversationEffect.CancelRecognizer -> destroyRecognizer()
+                is ConversationEffect.Send -> sendVoiceText(effect.text)
+                is ConversationEffect.Schedule -> scheduleTimer(effect.timer, effect.delayMs)
+                is ConversationEffect.CancelTimer -> cancelTimer(effect.timer)
+                ConversationEffect.CancelTimers -> cancelAllTimers()
+                is ConversationEffect.SetAvatar -> {
+                    nextUi = nextUi.copy(avatarState = effect.state)
+                }
+                is ConversationEffect.ShowMessage -> {
+                    nextUi = nextUi.copy(
+                        message = effect.message,
+                        messageErrorCode = effect.errorCode,
+                        messageSeq = messageSeqCounter.incrementAndGet(),
+                    )
+                }
+            }
+        }
+
+        if (step.state == ConversationState.OFF) {
+            teardownResources()
+        }
+
+        uiState = nextUi
+        onUiStateChanged(nextUi)
+
+        if (step.state == ConversationState.OFF && step.previousState != ConversationState.OFF) {
+            onBecameOff()
+        }
+        return step
+    }
+
+    private fun startRecognizer(nowMs: Long) {
+        destroyRecognizer()
+        stats.recordRestart(nowMs)
+        val generation = recognizerGeneration
+        try {
+            val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
+            sr.setRecognitionListener(createListener(generation))
+            recognizer = sr
+            sr.startListening(buildRecognizerIntent())
+        } catch (_: SecurityException) {
+            destroyRecognizer()
+            mainHandler.post {
+                if (!released) {
+                    dispatch(
+                        ConversationEvent.RecognizerError(ConversationErrors.INSUFFICIENT_PERMISSIONS),
+                        "StartSecurityException",
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            destroyRecognizer()
+            mainHandler.post {
+                if (!released) {
+                    dispatch(
+                        ConversationEvent.RecognizerError(ConversationErrors.CLIENT),
+                        "StartException",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun destroyRecognizer() {
+        recognizerGeneration += 1L
+        val sr = recognizer ?: return
+        recognizer = null
+        try {
+            sr.setRecognitionListener(null)
+        } catch (_: Exception) {
+            // Ignore OEM teardown quirks.
+        }
+        try {
+            sr.cancel()
+        } catch (_: Exception) {
+            // Ignore cancel errors on already-stopped recognizer.
+        }
+        try {
+            sr.destroy()
+        } catch (_: Exception) {
+            // Ignore destroy errors on already-destroyed recognizer.
+        }
+    }
+
+    private fun buildRecognizerIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
+    }
+
+    private fun createListener(generation: Long): RecognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (released || generation != recognizerGeneration) return
+            dispatch(ConversationEvent.ReadyForSpeech, "ReadyForSpeech")
+        }
+
+        override fun onBeginningOfSpeech() {}
+
+        override fun onRmsChanged(rmsdB: Float) {
+            if (released || generation != recognizerGeneration) return
+            if (machine.state != ConversationState.LISTENING) return
+            val clamped = rmsdB.coerceIn(-2f, 12f)
+            if (uiState.rmsDb != clamped) {
+                uiState = uiState.copy(rmsDb = clamped)
+                onUiStateChanged(uiState)
+            }
+        }
+
+        override fun onBufferReceived(buffer: ByteArray?) {}
+
+        override fun onEndOfSpeech() {}
+
+        override fun onError(error: Int) {
+            if (released || generation != recognizerGeneration) return
+            dispatch(ConversationEvent.RecognizerError(error), "RecognizerError($error)")
+        }
+
+        override fun onResults(results: Bundle) {
+            if (released || generation != recognizerGeneration) return
+            val text = results
+                .getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                .orEmpty()
+            dispatch(ConversationEvent.Results(text), "Results")
+        }
+
+        override fun onPartialResults(partialResults: Bundle) {
+            if (released || generation != recognizerGeneration) return
+            if (machine.state != ConversationState.LISTENING) return
+            val text = partialResults
+                .getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                .orEmpty()
+            if (text != uiState.partialTranscript) {
+                uiState = uiState.copy(partialTranscript = text)
+                onUiStateChanged(uiState)
+            }
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    private fun sendVoiceText(text: String) {
+        val generation = ++sendGeneration
+        val data = JSONObject()
+            .put("text", text)
+            .put("source", SOURCE_CONVERSATION_MODE)
+            .put("reply_hint", REPLY_HINT_SPEECH_SAY)
+        val params = JSONObject()
+            .put("type", "voice.text")
+            .put("data", data)
+            .put("notify", true)
+            .put("ttl_s", 300)
+
+        LocalClient.execute(appContext, "events.emit", params) { result ->
+            if (released || generation != sendGeneration) return@execute
+            val ok = result.optBoolean("ok", false)
+            val payload = result.optJSONObject("payload")
+            val delivery = payload?.optString("delivery", "")?.ifEmpty { null }
+                ?: if (payload?.optString("status") == "deduplicated") "queued" else null
+            dispatch(ConversationEvent.SendResult(ok = ok && delivery != null, delivery = delivery), "SendResult")
+        }
+    }
+
+    private fun scheduleTimer(timer: ConversationTimer, delayMs: Long) {
+        cancelTimer(timer)
+        val runnable = Runnable {
+            timers.remove(timer)
+            if (!released) {
+                dispatch(ConversationEvent.TimerFired(timer), "Timer(${timer.name})")
+            }
+        }
+        timers[timer] = runnable
+        if (delayMs <= 0L) {
+            mainHandler.post(runnable)
+        } else {
+            mainHandler.postDelayed(runnable, delayMs)
+        }
+    }
+
+    private fun cancelTimer(timer: ConversationTimer) {
+        timers.remove(timer)?.let { mainHandler.removeCallbacks(it) }
+    }
+
+    private fun cancelAllTimers() {
+        for (runnable in timers.values) {
+            mainHandler.removeCallbacks(runnable)
+        }
+        timers.clear()
+    }
+
+    private fun teardownResources() {
+        sendGeneration += 1L
+        destroyRecognizer()
+        cancelAllTimers()
+        if (NativeMedia.speechObserver === speechObserver) {
+            NativeMedia.speechObserver = null
+        }
+    }
+
+    private fun onMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    companion object {
+        private const val TAG = "ConversationController"
+        private val messageSeqCounter = AtomicLong(0L)
+        const val DEFAULT_LANGUAGE_TAG = "ja-JP"
+        const val SOURCE_CONVERSATION_MODE = "conversation_mode"
+        const val REPLY_HINT_SPEECH_SAY = "speech.say"
+    }
+}

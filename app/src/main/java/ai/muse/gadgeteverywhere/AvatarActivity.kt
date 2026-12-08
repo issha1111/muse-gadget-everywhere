@@ -1,9 +1,13 @@
 package ai.muse.gadgeteverywhere
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -14,6 +18,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.text.TextUtils
 import android.util.Log
@@ -26,6 +31,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
@@ -46,13 +52,22 @@ import java.util.concurrent.Future
 /**
  * Resident full-screen avatar home activity.
  * Plays silent looping avatar media via a dedicated ExoPlayer that never takes audio focus,
- * falls back to still image or app icon, and keeps DisplayActivity untouched for Muse overlays.
+ * falls back to still image or app icon, keeps DisplayActivity untouched for Muse overlays,
+ * and hosts the conversation-mode toggle, state overlays, and long-press diagnostics panel.
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class AvatarActivity : Activity() {
     private lateinit var playerView: PlayerView
     private lateinit var imageView: ImageView
     private lateinit var unpairedPanel: LinearLayout
+    private lateinit var subtitleText: TextView
+    private lateinit var levelBarTrack: FrameLayout
+    private lateinit var levelBarFill: View
+    private lateinit var overlayBadge: LinearLayout
+    private lateinit var overlayWarningDot: View
+    private lateinit var overlayPulseRow: LinearLayout
+    private lateinit var pulseBars: List<View>
+    private lateinit var overlayText: TextView
     private lateinit var statusText: TextView
     private lateinit var conversationButton: ImageButton
 
@@ -63,16 +78,58 @@ class AvatarActivity : Activity() {
     private var imageLoad: Future<*>? = null
     private var mediaGeneration = 0
     private var started = false
+    private var resumed = false
     private var autoStartedService = false
+    private var internalNavigation = false
+    private var userLeft = false
     private var transientStatusUntilMs = 0L
+    private var lastShownMessageSeq = 0L
+    private var animationStep = 0
+    private var conversationUi: ConversationController.UiState = ConversationService.currentUiState
     private var backCallback: Any? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+
     private val statusRefresh = object : Runnable {
         override fun run() {
             updateConnectionStatus()
             handler.postDelayed(this, 2000L)
+        }
+    }
+
+    private val overlayAnimator = object : Runnable {
+        override fun run() {
+            if (!resumed) return
+            when (conversationUi.state) {
+                ConversationState.SENDING, ConversationState.AWAITING_REPLY -> {
+                    val dots = when (animationStep % 3) {
+                        0 -> R.string.conv_thinking_1
+                        1 -> R.string.conv_thinking_2
+                        else -> R.string.conv_thinking_3
+                    }
+                    overlayText.setText(dots)
+                    animationStep += 1
+                    handler.postDelayed(this, 400L)
+                }
+
+                ConversationState.SPEAKING -> {
+                    val scales = SPEAKING_PULSE_FRAMES[animationStep % SPEAKING_PULSE_FRAMES.size]
+                    for (i in pulseBars.indices) {
+                        pulseBars[i].scaleY = scales[i]
+                    }
+                    animationStep += 1
+                    handler.postDelayed(this, 180L)
+                }
+
+                else -> Unit
+            }
+        }
+    }
+
+    private val conversationListener = ConversationService.Listener { ui ->
+        runOnUiThread {
+            if (!isDestroyed) applyConversationUi(ui)
         }
     }
 
@@ -95,6 +152,9 @@ class AvatarActivity : Activity() {
     override fun onStart() {
         super.onStart()
         started = true
+        internalNavigation = false
+        userLeft = false
+
         val paired = isPaired()
         unpairedPanel.visibility = if (paired) View.GONE else View.VISIBLE
         if (paired && !autoStartedService) {
@@ -103,27 +163,61 @@ class AvatarActivity : Activity() {
                 GadgetService.start(this)
             }
         }
+
+        ConversationService.addListener(conversationListener)
+        if (ConversationService.currentUiState.state == ConversationState.SUSPENDED) {
+            ConversationService.notifyUncovered()
+        }
+
         reloadAvatarMedia()
         updateConnectionStatus()
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        internalNavigation = false
         applyImmersiveMode()
         handler.removeCallbacks(statusRefresh)
         handler.post(statusRefresh)
+        syncOverlayAnimation()
     }
 
     override fun onPause() {
+        resumed = false
         handler.removeCallbacks(statusRefresh)
+        handler.removeCallbacks(overlayAnimator)
         super.onPause()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (!internalNavigation && ConversationService.currentUiState.isActive) {
+            userLeft = true
+            ConversationService.notifyUserLeft()
+        }
     }
 
     override fun onStop() {
         started = false
+        ConversationService.removeListener(conversationListener)
         imageLoad?.cancel(true)
         imageLoad = null
         releasePlayer()
+
+        if (!userLeft && !isChangingConfigurations && ConversationService.currentUiState.isActive) {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            val km = getSystemService(KEYGUARD_SERVICE) as KeyguardManager
+            val screenOffOrLocked = !pm.isInteractive || km.isKeyguardLocked
+            val otherVisible = GadgetApplication.visibleActivity.get()?.let { it !== this } == true
+            val displayActive = DeviceBridge.current?.screenActivity?.get() != null
+            val coveredByInAppActivity = internalNavigation || otherVisible || displayActive
+            if (!screenOffOrLocked && coveredByInAppActivity) {
+                ConversationService.notifyCovered()
+            }
+            // When screen turns off or locks, ConversationService continues running in foreground.
+        }
+
         super.onStop()
     }
 
@@ -135,6 +229,20 @@ class AvatarActivity : Activity() {
     @Deprecated("Deprecated in Android")
     override fun onBackPressed() {
         // Home screen: ignore back press so accidental taps do not exit the avatar.
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_RECORD_AUDIO) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            startConversationMode()
+        } else {
+            showTransientStatus(getString(R.string.voice_permission))
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -149,6 +257,10 @@ class AvatarActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (isFinishing && !isChangingConfigurations && ConversationService.currentUiState.isActive) {
+            ConversationService.notifyDestroyed()
+        }
+        ConversationService.removeListener(conversationListener)
         if (Build.VERSION.SDK_INT >= 33) {
             (backCallback as? OnBackInvokedCallback)?.let {
                 onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
@@ -164,7 +276,7 @@ class AvatarActivity : Activity() {
         super.onDestroy()
     }
 
-    /** Switch the displayed avatar state; M3 conversation mode will drive this. */
+    /** Switch the displayed avatar state; driven by ConversationService state transitions. */
     fun setAvatarState(state: AvatarState) {
         if (currentState == state) return
         currentState = state
@@ -229,6 +341,7 @@ class AvatarActivity : Activity() {
             addView(
                 Ui.primaryButton(this@AvatarActivity, getString(R.string.avatar_pair_button)).apply {
                     setOnClickListener {
+                        internalNavigation = true
                         startActivity(Intent(this@AvatarActivity, PairActivity::class.java))
                     }
                 },
@@ -268,18 +381,134 @@ class AvatarActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
+        subtitleText = TextView(this).apply {
+            textSize = 15f
+            setTextColor(getColor(R.color.ink))
+            gravity = Gravity.CENTER
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            background = pillDrawable(0xB8101014.toInt(), dp(14))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            visibility = View.GONE
+        }
+        bottomBar.addView(
+            subtitleText,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(8)
+            },
+        )
+
+        levelBarTrack = FrameLayout(this).apply {
+            background = pillDrawable(0x99101014.toInt(), dp(4))
+            visibility = View.GONE
+        }
+        levelBarFill = View(this).apply {
+            background = pillDrawable(getColor(R.color.ok), dp(4))
+            pivotX = 0f
+            scaleX = 0.08f
+        }
+        levelBarTrack.addView(
+            levelBarFill,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        bottomBar.addView(
+            levelBarTrack,
+            LinearLayout.LayoutParams(dp(180), dp(6)).apply {
+                bottomMargin = dp(8)
+            },
+        )
+
+        overlayWarningDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(getColor(R.color.warn))
+            }
+            visibility = View.GONE
+        }
+        val bars = mutableListOf<View>()
+        overlayPulseRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            repeat(3) { idx ->
+                val bar = View(this@AvatarActivity).apply {
+                    background = pillDrawable(getColor(R.color.accent), dp(2))
+                    scaleY = 0.4f
+                }
+                bars.add(bar)
+                addView(
+                    bar,
+                    LinearLayout.LayoutParams(dp(4), dp(16)).apply {
+                        if (idx > 0) marginStart = dp(4)
+                    },
+                )
+            }
+        }
+        pulseBars = bars
+
+        overlayText = TextView(this).apply {
+            textSize = 14f
+            setTextColor(getColor(R.color.ink))
+            gravity = Gravity.CENTER
+        }
+
+        overlayBadge = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillDrawable(0xAA101014.toInt(), dp(14))
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            visibility = View.GONE
+            addView(
+                overlayWarningDot,
+                LinearLayout.LayoutParams(dp(10), dp(10)).apply {
+                    marginEnd = dp(8)
+                },
+            )
+            addView(
+                overlayPulseRow,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginEnd = dp(8)
+                },
+            )
+            addView(
+                overlayText,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        bottomBar.addView(
+            overlayBadge,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(8)
+            },
+        )
+
         statusText = TextView(this).apply {
             textSize = 13f
             setTextColor(getColor(R.color.ink))
             gravity = Gravity.CENTER
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(16).toFloat()
-                setColor(0x99101014.toInt())
-            }
+            background = pillDrawable(0x99101014.toInt(), dp(16))
             setPadding(dp(14), dp(6), dp(14), dp(6))
+            setOnLongClickListener {
+                showDiagnosticsDialog()
+                true
+            }
         }
         bottomBar.addView(
             statusText,
@@ -289,17 +518,19 @@ class AvatarActivity : Activity() {
             ),
         )
 
-        // Placeholder for M3 conversation-mode toggle: disabled and non-crashing in M2.
         conversationButton = ImageButton(this).apply {
-            contentDescription = getString(R.string.avatar_conversation_placeholder)
+            contentDescription = getString(R.string.avatar_conversation_start)
             setImageResource(R.drawable.ic_mic)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             background = circleDrawable(0x991B1D24.toInt(), getColor(R.color.line), dp(2))
             val pad = dp(20)
             setPadding(pad, pad, pad, pad)
-            alpha = 0.55f
-            isEnabled = false
-            setOnClickListener { /* Wired in M3 */ }
+            isEnabled = true
+            setOnClickListener { toggleConversationMode() }
+            setOnLongClickListener {
+                showDiagnosticsDialog()
+                true
+            }
         }
         bottomBar.addView(
             conversationButton,
@@ -324,11 +555,171 @@ class AvatarActivity : Activity() {
         return root
     }
 
+    private fun toggleConversationMode() {
+        if (conversationUi.isActive) {
+            ConversationService.toggleOff(this)
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            internalNavigation = true
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO)
+            return
+        }
+        startConversationMode()
+    }
+
+    private fun startConversationMode() {
+        if (!ConversationService.startAndToggleOn(this)) {
+            showTransientStatus(getString(R.string.conv_msg_start_failed))
+        }
+    }
+
+    private fun applyConversationUi(ui: ConversationController.UiState) {
+        val stateChanged = conversationUi.state != ui.state
+        conversationUi = ui
+        setAvatarState(ui.avatarState)
+
+        // Show new one-shot state machine messages (deduplicated by monotonic sequence number).
+        if (ui.message != null && ui.messageSeq != lastShownMessageSeq) {
+            lastShownMessageSeq = ui.messageSeq
+            showTransientStatus(formatConversationMessage(ui.message, ui.messageErrorCode), 6000L)
+        }
+
+        // Subtitle (partial recognition text during listening/sending).
+        val subtitle = ui.partialTranscript.trim()
+        if (subtitle.isNotEmpty() && (ui.state == ConversationState.LISTENING || ui.state == ConversationState.SENDING)) {
+            subtitleText.text = subtitle
+            subtitleText.visibility = View.VISIBLE
+        } else {
+            subtitleText.text = ""
+            subtitleText.visibility = View.GONE
+        }
+
+        // Audio level bar (listening/standby).
+        if (ui.state == ConversationState.LISTENING || ui.state == ConversationState.STANDBY) {
+            levelBarTrack.visibility = View.VISIBLE
+            val normalized = if (ui.state == ConversationState.LISTENING) {
+                ((ui.rmsDb + 2f) / 12f).coerceIn(0.06f, 1f)
+            } else {
+                0.06f
+            }
+            levelBarFill.scaleX = normalized
+        } else {
+            levelBarTrack.visibility = View.GONE
+        }
+
+        // State-specific overlay badge (§3.7).
+        when (ui.state) {
+            ConversationState.RECOVERING -> {
+                overlayBadge.visibility = View.VISIBLE
+                overlayWarningDot.visibility = View.VISIBLE
+                overlayPulseRow.visibility = View.GONE
+                overlayText.setText(R.string.conv_state_recovering)
+            }
+
+            ConversationState.SENDING, ConversationState.AWAITING_REPLY -> {
+                overlayBadge.visibility = View.VISIBLE
+                overlayWarningDot.visibility = View.GONE
+                overlayPulseRow.visibility = View.GONE
+                if (stateChanged) overlayText.setText(R.string.conv_thinking_1)
+            }
+
+            ConversationState.SPEAKING -> {
+                overlayBadge.visibility = View.VISIBLE
+                overlayWarningDot.visibility = View.GONE
+                overlayPulseRow.visibility = View.VISIBLE
+                overlayText.setText(R.string.conv_state_speaking)
+            }
+
+            else -> {
+                overlayBadge.visibility = View.GONE
+            }
+        }
+
+        // Toggle button styling (color change when active).
+        val (fillColor, strokeColor, iconColor) = when (ui.state) {
+            ConversationState.OFF -> Triple(0x991B1D24.toInt(), getColor(R.color.line), getColor(R.color.ink))
+            ConversationState.STANDBY, ConversationState.LISTENING ->
+                Triple(getColor(R.color.ok), getColor(R.color.ink), getColor(R.color.accent_ink))
+            ConversationState.SENDING, ConversationState.AWAITING_REPLY ->
+                Triple(getColor(R.color.accent), getColor(R.color.ink), getColor(R.color.accent_ink))
+            ConversationState.SPEAKING ->
+                Triple(getColor(R.color.accent), getColor(R.color.ok), getColor(R.color.accent_ink))
+            ConversationState.RECOVERING ->
+                Triple(getColor(R.color.warn), getColor(R.color.ink), getColor(R.color.accent_ink))
+            ConversationState.SUSPENDED ->
+                Triple(0xAA262932.toInt(), getColor(R.color.warn), getColor(R.color.ink_dim))
+        }
+        conversationButton.background = circleDrawable(fillColor, strokeColor, dp(2))
+        conversationButton.imageTintList = ColorStateList.valueOf(iconColor)
+        conversationButton.contentDescription = getString(
+            if (ui.isActive) R.string.avatar_conversation_stop else R.string.avatar_conversation_start,
+        )
+
+        if (stateChanged) {
+            syncOverlayAnimation()
+            updateConnectionStatus()
+        }
+    }
+
+    private fun syncOverlayAnimation() {
+        handler.removeCallbacks(overlayAnimator)
+        if (!resumed) return
+        if (conversationUi.state == ConversationState.SENDING ||
+            conversationUi.state == ConversationState.AWAITING_REPLY ||
+            conversationUi.state == ConversationState.SPEAKING
+        ) {
+            animationStep = 0
+            handler.post(overlayAnimator)
+        }
+    }
+
+    private fun formatConversationMessage(message: ConversationMessage, errorCode: Int?): String = when (message) {
+        ConversationMessage.PERMISSION_REQUIRED -> getString(R.string.voice_permission)
+        ConversationMessage.RECOGNIZER_UNAVAILABLE -> getString(R.string.voice_unavailable)
+        ConversationMessage.SERVICE_NOT_READY -> getString(R.string.conv_msg_service_not_ready)
+        ConversationMessage.FORWARDING_OFF -> getString(R.string.conv_msg_forwarding_off)
+        ConversationMessage.NO_REPLY -> getString(R.string.conv_msg_no_reply)
+        ConversationMessage.SEND_FAILED -> getString(R.string.conv_msg_send_failed)
+        ConversationMessage.UNRECOVERABLE_ERROR ->
+            getString(R.string.conv_msg_unrecoverable_error, errorCode ?: 0)
+        ConversationMessage.TOO_MANY_ERRORS ->
+            getString(R.string.conv_msg_too_many_errors, errorCode ?: 0)
+        ConversationMessage.IDLE_TIMEOUT -> getString(R.string.conv_msg_idle_timeout)
+    }
+
+    private fun showDiagnosticsDialog() {
+        val summary = ConversationService.stats.formatSummary(SystemClock.elapsedRealtime())
+        val textView = Ui.monoBlock(this).apply {
+            text = summary
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+            setTextIsSelectable(true)
+        }
+        val scrollView = ScrollView(this).apply {
+            addView(textView)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.conv_diag_title)
+            .setView(scrollView)
+            .setNeutralButton(R.string.conv_diag_reset) { _, _ ->
+                ConversationService.stats.reset()
+            }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
     private fun circleDrawable(fillColor: Int, strokeColor: Int, strokeWidthPx: Int): GradientDrawable =
         GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(fillColor)
             setStroke(strokeWidthPx, strokeColor)
+        }
+
+    private fun pillDrawable(fillColor: Int, radiusPx: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx.toFloat()
+            setColor(fillColor)
         }
 
     private fun showGearMenu() {
@@ -340,7 +731,10 @@ class AvatarActivity : Activity() {
             .setTitle(R.string.avatar_menu_title)
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> startActivity(Intent(this, ControlActivity::class.java))
+                    0 -> {
+                        internalNavigation = true
+                        startActivity(Intent(this, ControlActivity::class.java))
+                    }
                     1 -> launchAssetPicker()
                 }
             }
@@ -350,8 +744,10 @@ class AvatarActivity : Activity() {
 
     private fun launchAssetPicker() {
         try {
+            internalNavigation = true
             startActivityForResult(AvatarImport.buildPickerIntent(), AvatarImport.REQUEST_CODE)
         } catch (_: ActivityNotFoundException) {
+            internalNavigation = false
             showTransientStatus(getString(R.string.avatar_import_unavailable))
         }
     }
@@ -532,7 +928,16 @@ class AvatarActivity : Activity() {
         val paired = isPaired()
         unpairedPanel.visibility = if (paired) View.GONE else View.VISIBLE
         if (SystemClock.elapsedRealtime() < transientStatusUntilMs) return
-        val label = if (!paired) {
+        val label = if (conversationUi.isActive) {
+            when (conversationUi.state) {
+                ConversationState.STANDBY, ConversationState.LISTENING -> R.string.conv_state_listening
+                ConversationState.SENDING, ConversationState.AWAITING_REPLY -> R.string.conv_state_thinking
+                ConversationState.SPEAKING -> R.string.conv_state_speaking
+                ConversationState.RECOVERING -> R.string.conv_state_recovering
+                ConversationState.SUSPENDED -> R.string.conv_state_suspended
+                ConversationState.OFF -> R.string.conv_state_off
+            }
+        } else if (!paired) {
             R.string.service_unpaired
         } else {
             val state = DeviceBridge.current?.connection?.optString("state") ?: GadgetService.lastState
@@ -552,4 +957,14 @@ class AvatarActivity : Activity() {
     private fun isPaired(): Boolean = File(filesDir, "musegadget/pairing.json").isFile
 
     private fun workspaceDir(): File = File(filesDir, "workspace")
+
+    companion object {
+        private const val REQUEST_RECORD_AUDIO = 1001
+        private val SPEAKING_PULSE_FRAMES = arrayOf(
+            floatArrayOf(0.35f, 0.95f, 0.50f),
+            floatArrayOf(0.85f, 0.45f, 0.90f),
+            floatArrayOf(0.55f, 1.00f, 0.35f),
+            floatArrayOf(0.95f, 0.60f, 0.75f),
+        )
+    }
 }

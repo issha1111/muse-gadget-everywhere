@@ -2,6 +2,8 @@ package ai.muse.gadgeteverywhere
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.media3.common.AudioAttributes
@@ -15,10 +17,25 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** Main-looper-owned playback and speech, with observable asynchronous jobs. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class NativeMedia(private val context: Context, private val emit: (String, JSONObject) -> Unit) {
+    /** Kotlin-side observer for TTS lifecycle events, always invoked on the main Looper. */
+    interface SpeechObserver {
+        fun onStart(id: String, text: String)
+        fun onDone(id: String)
+        fun onError(id: String)
+        fun onStop(id: String, interrupted: Boolean)
+    }
+
+    companion object {
+        @Volatile var speechObserver: SpeechObserver? = null
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val utteranceTexts = ConcurrentHashMap<String, String>()
     val player: ExoPlayer = ExoPlayer.Builder(context).build().apply {
         setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
         setHandleAudioBecomingNoisy(true)
@@ -50,15 +67,27 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
             speechState = if (speechReady) "ready" else "unavailable"
         }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(id: String) { if (id == speechJob) { speechState = "speaking"; GadgetService.playbackActive(true, "speech") } }
+            override fun onStart(id: String) {
+                if (id == speechJob) { speechState = "speaking"; GadgetService.playbackActive(true, "speech") }
+                val spoken = utteranceTexts[id] ?: ""
+                main.post { speechObserver?.onStart(id, spoken) }
+            }
             override fun onDone(id: String) {
                 if (id == speechJob) { speechState = "completed"; GadgetService.playbackActive(false, "speech") }
                 emit("speech.completed", JSONObject().put("job_id", id))
+                utteranceTexts.remove(id)
+                main.post { speechObserver?.onDone(id) }
             }
             @Deprecated("Deprecated in Android")
             override fun onError(id: String) {
                 if (id == speechJob) { speechState = "error"; GadgetService.playbackActive(false, "speech") }
                 emit("speech.error", JSONObject().put("job_id", id))
+                utteranceTexts.remove(id)
+                main.post { speechObserver?.onError(id) }
+            }
+            override fun onStop(id: String, interrupted: Boolean) {
+                utteranceTexts.remove(id)
+                main.post { speechObserver?.onStop(id, interrupted) }
             }
         })
     }
@@ -135,9 +164,16 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         require(rate.isFinite() && rate in 0.5..2.0) { "rate must be 0.5..2.0" }
         tts?.language = locale
         tts?.setSpeechRate(rate.toFloat())
-        speechJob = UUID.randomUUID().toString()
+        val jobId = UUID.randomUUID().toString()
+        if (utteranceTexts.size > 16) utteranceTexts.clear()
+        utteranceTexts[jobId] = text
+        speechJob = jobId
         speechState = "queued"
-        require(tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, speechJob) == TextToSpeech.SUCCESS) { "TTS rejected the utterance" }
+        val spoken = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, speechJob) == TextToSpeech.SUCCESS
+        if (!spoken) {
+            utteranceTexts.remove(jobId)
+            throw IllegalArgumentException("TTS rejected the utterance")
+        }
         return speechStatus()
     }
 
@@ -153,6 +189,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     }
 
     fun close() {
+        utteranceTexts.clear()
         tts?.stop()
         tts?.shutdown()
         mediaSession.release()
