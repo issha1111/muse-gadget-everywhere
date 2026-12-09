@@ -747,13 +747,119 @@ class ConversationMachineTest {
         assertNotNull(spacedRemainder)
         assertEquals("明日の天気は", spacedRemainder!!.remainder)
 
-        // Non-matches: bare よし, prefix-like non-form, mid-utterance, empty/blank, invalid おい combo.
+        // Non-matches: bare よし/吉, prefix-like non-form, mid-utterance, empty/blank, invalid おい/オイ combos.
         assertNull(ConversationMachine.matchWakeWord(listOf("よし")))
         assertNull(ConversationMachine.matchWakeWord(listOf("よしいくか")))
         assertNull(ConversationMachine.matchWakeWord(listOf("あしたはよしださんに会う")))
         assertNull(ConversationMachine.matchWakeWord(emptyList()))
         assertNull(ConversationMachine.matchWakeWord(listOf("", "   ")))
         assertNull(ConversationMachine.matchWakeWord(listOf("おいよしちゃん")))
+    }
+
+    @Test
+    fun matchWakeWordMatchesKanjiAndKatakanaVariationsAndExtractsRemainder() {
+        val kanjiPrefixes = listOf(
+            "吉田",
+            "吉田さん",
+            "吉田ちゃん",
+            "吉田ちゃーん",
+            "おい吉田",
+            "おい吉田さん",
+            "おい吉田ちゃん",
+            "おい吉田ちゃーん",
+            "オイ吉田",
+            "オイ吉田さん",
+            "オイ吉田ちゃん",
+            "オイ吉田ちゃーん",
+            "吉さん",
+            "吉ちゃん",
+        )
+        for (prefix in kanjiPrefixes) {
+            val match = ConversationMachine.matchWakeWord(listOf(prefix))
+            assertNotNull("Expected kanji wake match for '$prefix'", match)
+            assertEquals("Expected empty remainder for '$prefix'", "", match!!.remainder)
+        }
+
+        val katakanaPrefixes = listOf(
+            "ヨシダ",
+            "ヨシダさん",
+            "ヨシダちゃん",
+            "ヨシダちゃーん",
+            "おいヨシダ",
+            "おいヨシダさん",
+            "おいヨシダちゃん",
+            "おいヨシダちゃーん",
+            "オイヨシダ",
+            "オイヨシダさん",
+            "オイヨシダちゃん",
+            "オイヨシダちゃーん",
+            "オイよしだ",
+            "オイよしださん",
+            "オイよしだちゃん",
+            "オイよしだちゃーん",
+        )
+        for (prefix in katakanaPrefixes) {
+            val match = ConversationMachine.matchWakeWord(listOf(prefix))
+            assertNotNull("Expected katakana wake match for '$prefix'", match)
+            assertEquals("Expected empty remainder for '$prefix'", "", match!!.remainder)
+        }
+
+        // Remainder extraction slices by the matched orthography's actual prefix length (not hiragana length).
+        assertEquals("明日の天気は", ConversationMachine.matchWakeWord(listOf("吉田さん明日の天気は"))?.remainder)
+        assertEquals("明日の天気は", ConversationMachine.matchWakeWord(listOf("吉田明日の天気は"))?.remainder)
+        assertEquals("明日の天気は", ConversationMachine.matchWakeWord(listOf("おい吉田さん明日の天気は"))?.remainder)
+        assertEquals("明日の天気は", ConversationMachine.matchWakeWord(listOf("おい、吉田さん 明日の天気は"))?.remainder)
+        assertEquals("明日の天気は", ConversationMachine.matchWakeWord(listOf("オイ吉田ちゃーん明日の天気は"))?.remainder)
+        assertEquals("明日の天気は", ConversationMachine.matchWakeWord(listOf("吉さん明日の天気は"))?.remainder)
+        assertEquals("明日の天気は", ConversationMachine.matchWakeWord(listOf("吉ちゃん明日の天気は"))?.remainder)
+        assertEquals("明日の天気は", ConversationMachine.matchWakeWord(listOf("ヨシダさん明日の天気は"))?.remainder)
+        assertEquals("明日の天気は", ConversationMachine.matchWakeWord(listOf("ﾖｼﾀﾞさん明日の天気は"))?.remainder)
+
+        val punctuatedKanji = ConversationMachine.matchWakeWord(listOf("吉田さん、明日の天気は"))
+        assertNotNull(punctuatedKanji)
+        assertEquals("、明日の天気は", punctuatedKanji!!.remainder)
+        assertEquals("明日の天気は", ConversationMachine.normalizeText(punctuatedKanji.remainder))
+
+        // Non-matches: bare 吉, unsupported suffix 吉くん, mid-utterance kanji/katakana, callout + short stem.
+        assertNull(ConversationMachine.matchWakeWord(listOf("吉")))
+        assertNull(ConversationMachine.matchWakeWord(listOf("吉くん")))
+        assertNull(ConversationMachine.matchWakeWord(listOf("今日は吉田さんに会う")))
+        assertNull(ConversationMachine.matchWakeWord(listOf("今日はヨシダさんに会う")))
+        assertNull(ConversationMachine.matchWakeWord(listOf("おい吉さん")))
+        assertNull(ConversationMachine.matchWakeWord(listOf("オイ吉ちゃん")))
+    }
+
+    @Test
+    fun kanjiWakeWordsActivateAndRejectNonWakeKanjiInGatedStandby() {
+        for (wakeOnly in listOf("吉田さん", "吉田", "おい吉田さん", "吉さん", "吉ちゃん", "ヨシダさん")) {
+            val machine = ConversationMachine()
+            startToListening(machine, nowMs = 1_000L)
+            val res = machine.onEvent(ConversationEvent.Results(wakeOnly), nowMs = 2_000L)
+            assertEquals("Expected STANDBY for '$wakeOnly'", ConversationState.STANDBY, res.state)
+            assertTrue("Expected activated for '$wakeOnly'", machine.currentSnapshot().activated)
+            assertTrue("Expected SpeakConfirmation for '$wakeOnly'", res.effects.contains(ConversationEffect.SpeakConfirmation))
+            assertTrue("Expected no Send for '$wakeOnly'", res.effects.none { it is ConversationEffect.Send })
+        }
+
+        // Kanji wake + content activates immediately and sends the exact remainder.
+        val withContent = ConversationMachine()
+        startToListening(withContent, nowMs = 1_000L)
+        val sent = withContent.onEvent(ConversationEvent.Results("吉田さん明日の天気は"), nowMs = 2_000L)
+        assertEquals(ConversationState.SENDING, sent.state)
+        assertTrue(withContent.currentSnapshot().activated)
+        assertTrue(sent.effects.contains(ConversationEffect.Send("明日の天気は")))
+        assertTrue(sent.effects.none { it == ConversationEffect.SpeakConfirmation })
+
+        // Non-wake kanji phrases stay gated with quiet restart.
+        for (ignored in listOf("吉", "吉くん", "今日は吉田さんに会う")) {
+            val machine = ConversationMachine()
+            startToListening(machine, nowMs = 1_000L)
+            val res = machine.onEvent(ConversationEvent.Results(ignored), nowMs = 2_000L)
+            assertEquals("Expected STANDBY for '$ignored'", ConversationState.STANDBY, res.state)
+            assertFalse("Expected gated for '$ignored'", machine.currentSnapshot().activated)
+            assertTrue("Expected no Send for '$ignored'", res.effects.none { it is ConversationEffect.Send })
+            assertTrue("Expected no SpeakConfirmation for '$ignored'", res.effects.none { it == ConversationEffect.SpeakConfirmation })
+        }
     }
 
     @Test
@@ -847,20 +953,24 @@ class ConversationMachineTest {
 
     @Test
     fun wakeWordMatchOnSecondCandidateActivates() {
+        // Confirm 1st candidates do not match so these genuinely exercise 2nd-candidate fallback.
+        assertNull(ConversationMachine.matchWakeWord(listOf("よした")))
+        assertNull(ConversationMachine.matchWakeWord(listOf("よしたさん明日の天気は")))
+
         // Wake-only match on 2nd candidate.
         val m1 = ConversationMachine()
         startToListening(m1, nowMs = 1_000L)
-        val r1 = m1.onEvent(ConversationEvent.Results(listOf("吉田", "よしだ")), nowMs = 2_000L)
+        val r1 = m1.onEvent(ConversationEvent.Results(listOf("よした", "よしだ")), nowMs = 2_000L)
         assertEquals(ConversationState.STANDBY, r1.state)
         assertTrue(m1.currentSnapshot().activated)
         assertTrue(r1.effects.contains(ConversationEffect.SpeakConfirmation))
         assertTrue(r1.effects.none { it is ConversationEffect.Send })
 
-        // Wake + content match on 2nd candidate.
+        // Wake + content match on 2nd candidate (kanji form).
         val m2 = ConversationMachine()
         startToListening(m2, nowMs = 1_000L)
         val r2 = m2.onEvent(
-            ConversationEvent.Results(listOf("吉田さん明日の天気は", "よしださん明日の天気は")),
+            ConversationEvent.Results(listOf("よしたさん明日の天気は", "吉田さん明日の天気は")),
             nowMs = 2_000L,
         )
         assertEquals(ConversationState.SENDING, r2.state)

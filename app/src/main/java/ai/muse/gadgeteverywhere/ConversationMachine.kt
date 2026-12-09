@@ -170,19 +170,28 @@ class ConversationMachine(
     companion object {
         private const val MAX_LEVENSHTEIN_CHARS = 512
         private val STOP_COMMANDS = setOf("停止", "とめて", "ストップ", "終了")
-        // Normalized wake-word prefixes, sorted longest-first so suffixed forms match before shorter roots.
-        private val WAKE_PREFIXES = listOf(
-            "おいよしだちゃーん",
-            "おいよしだちゃん",
-            "おいよしださん",
-            "おいよしだ",
-            "よしだちゃーん",
-            "よしだちゃん",
-            "よしださん",
-            "よしだ",
-            "よしちゃん",
-            "よしさん",
-        ).sortedByDescending { it.length }
+        // Normalized wake-word prefixes (hiragana, katakana, kanji), sorted longest-first
+        // so suffixed forms match before shorter roots.
+        private val WAKE_PREFIXES = buildList {
+            val callouts = listOf("", "おい", "オイ")
+            val fullStems = listOf("よしだ", "ヨシダ", "吉田")
+            val suffixes = listOf("", "さん", "ちゃん", "ちゃーん")
+            for (callout in callouts) {
+                for (stem in fullStems) {
+                    for (suffix in suffixes) {
+                        add(callout + stem + suffix)
+                    }
+                }
+            }
+            // Short-stem forms require a suffix (bare "よし"/"吉" and callout+short-stem are rejected).
+            val shortStems = listOf("よし", "吉")
+            val shortSuffixes = listOf("さん", "ちゃん")
+            for (stem in shortStems) {
+                for (suffix in shortSuffixes) {
+                    add(stem + suffix)
+                }
+            }
+        }.sortedByDescending { it.length }
 
         /** Pure state transition function: (snapshot, event, nowMs, config) -> (nextSnapshot, StepResult). */
         fun reduce(
