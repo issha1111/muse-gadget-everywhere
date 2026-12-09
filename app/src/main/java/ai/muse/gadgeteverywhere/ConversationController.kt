@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -69,8 +70,7 @@ class ConversationController(
     private var sendGeneration = 0L
     private var uiState = UiState()
     private var released = false
-    private var musicMuted = false
-    private var savedMusicVolume: Int? = null
+    private val mutedStreams = LinkedHashSet<Int>()
     private var currentSessionPreferOffline = false
 
     private val speechObserver = object : NativeMedia.SpeechObserver {
@@ -208,7 +208,7 @@ class ConversationController(
             }
         }
 
-        syncMusicMuteForState(step.state)
+        syncBeepMuteForState(step.state)
 
         if (step.state == ConversationState.OFF) {
             teardownResources()
@@ -224,6 +224,7 @@ class ConversationController(
     }
 
     private fun startRecognizer(nowMs: Long) {
+        muteBeepStreams()
         destroyRecognizer()
         stats.recordRestart(nowMs)
         val generation = recognizerGeneration
@@ -306,7 +307,7 @@ class ConversationController(
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
         // Reduce silent-restart frequency; some recognizer implementations ignore these
-        // extras (DESIGN §3.4), so STREAM_MUSIC muting is the primary beep countermeasure.
+        // extras (DESIGN §3.4), so multi-stream beep muting is the primary beep countermeasure.
         putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, SPEECH_INPUT_MINIMUM_LENGTH_MS)
         putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, SPEECH_INPUT_COMPLETE_SILENCE_MS)
         putExtra(
@@ -321,6 +322,9 @@ class ConversationController(
     private fun createListener(generation: Long): RecognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             if (released || generation != recognizerGeneration) return
+            if (shouldMuteForState(machine.state)) {
+                muteBeepStreams()
+            }
             dispatch(ConversationEvent.ReadyForSpeech, "ReadyForSpeech")
         }
 
@@ -328,6 +332,9 @@ class ConversationController(
 
         override fun onRmsChanged(rmsdB: Float) {
             if (released || generation != recognizerGeneration) return
+            if (shouldMuteForState(machine.state)) {
+                muteBeepStreams()
+            }
             if (machine.state != ConversationState.LISTENING) return
             val clamped = rmsdB.coerceIn(-2f, 12f)
             if (uiState.rmsDb != clamped) {
@@ -419,7 +426,7 @@ class ConversationController(
         timers.clear()
     }
 
-    private fun shouldMuteMusicFor(state: ConversationState): Boolean = when (state) {
+    private fun shouldMuteForState(state: ConversationState): Boolean = when (state) {
         ConversationState.STANDBY,
         ConversationState.LISTENING,
         ConversationState.SENDING,
@@ -433,44 +440,39 @@ class ConversationController(
         -> false
     }
 
-    private fun syncMusicMuteForState(state: ConversationState) {
-        if (shouldMuteMusicFor(state)) {
-            muteMusicStream()
+    private fun syncBeepMuteForState(state: ConversationState) {
+        if (shouldMuteForState(state)) {
+            muteBeepStreams()
         } else {
-            restoreMusicStream()
+            restoreBeepStreams()
         }
     }
 
-    private fun muteMusicStream() {
+    private fun muteBeepStreams() {
         val am = audioManager ?: return
-        try {
-            val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            if (!musicMuted) {
-                savedMusicVolume = current
+        for (stream in BEEP_STREAMS) {
+            try {
+                if (!am.isStreamMute(stream)) {
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                    mutedStreams.add(stream)
+                }
+            } catch (_: Exception) {
+                // Ignore OEM AudioManager quirks per stream so other streams still mute.
             }
-            if (!musicMuted || current != 0) {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-            }
-            musicMuted = true
-        } catch (_: Exception) {
-            if (!musicMuted) {
-                savedMusicVolume = null
-            }
-            // Ignore OEM AudioManager quirks.
         }
     }
 
-    private fun restoreMusicStream() {
-        if (!musicMuted) return
-        val volumeToRestore = savedMusicVolume
-        musicMuted = false
-        savedMusicVolume = null
-        if (volumeToRestore == null) return
+    private fun restoreBeepStreams() {
+        if (mutedStreams.isEmpty()) return
+        val streamsToRestore = mutedStreams.toList()
+        mutedStreams.clear()
         val am = audioManager ?: return
-        try {
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, volumeToRestore, 0)
-        } catch (_: Exception) {
-            // Ignore OEM AudioManager quirks.
+        for (stream in streamsToRestore) {
+            try {
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+            } catch (_: Exception) {
+                // Ignore OEM AudioManager quirks per stream so other streams still restore.
+            }
         }
     }
 
@@ -482,7 +484,7 @@ class ConversationController(
         if (NativeMedia.speechObserver === speechObserver) {
             NativeMedia.speechObserver = null
         }
-        restoreMusicStream()
+        restoreBeepStreams()
     }
 
     private fun onMain(action: () -> Unit) {
@@ -502,5 +504,27 @@ class ConversationController(
         private const val SPEECH_INPUT_MINIMUM_LENGTH_MS = 15_000L
         private const val SPEECH_INPUT_COMPLETE_SILENCE_MS = 4_000L
         private const val SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_MS = 3_000L
+        // Streams that may carry SpeechRecognizer start/stop beeps on Android 9/10+.
+        // Only STREAM_ALARM is intentionally excluded so alarms are never silenced.
+        private val BEEP_STREAMS: IntArray = if (Build.VERSION.SDK_INT >= 26) {
+            intArrayOf(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.STREAM_NOTIFICATION,
+                AudioManager.STREAM_SYSTEM,
+                AudioManager.STREAM_RING,
+                AudioManager.STREAM_VOICE_CALL,
+                AudioManager.STREAM_ACCESSIBILITY,
+                AudioManager.STREAM_DTMF,
+            )
+        } else {
+            intArrayOf(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.STREAM_NOTIFICATION,
+                AudioManager.STREAM_SYSTEM,
+                AudioManager.STREAM_RING,
+                AudioManager.STREAM_VOICE_CALL,
+                AudioManager.STREAM_DTMF,
+            )
+        }
     }
 }
