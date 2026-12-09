@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -67,6 +69,7 @@ class ConversationController(
     }
 
     private var recognizer: SpeechRecognizer? = null
+    private var thinkingPlayer: MediaPlayer? = null
     private var recognizerGeneration = 0L
     private var sendGeneration = 0L
     private var uiState = UiState()
@@ -212,6 +215,7 @@ class ConversationController(
         }
 
         syncBeepMuteForState(step.state)
+        syncThinkingSoundForState(step.state)
 
         if (step.state == ConversationState.OFF) {
             teardownResources()
@@ -439,14 +443,19 @@ class ConversationController(
         timers.clear()
     }
 
+    /**
+     * Muted states: STANDBY, LISTENING, SENDING, RECOVERING (recognizer active or restarting).
+     * Unmuted states: AWAITING_REPLY (recognizer already destroyed in SENDING; thinking chime
+     * plays on STREAM_MUSIC), SPEAKING (TTS playback), SUSPENDED, OFF.
+     */
     private fun shouldMuteForState(state: ConversationState): Boolean = when (state) {
         ConversationState.STANDBY,
         ConversationState.LISTENING,
         ConversationState.SENDING,
-        ConversationState.AWAITING_REPLY,
         ConversationState.RECOVERING,
         -> true
 
+        ConversationState.AWAITING_REPLY,
         ConversationState.SPEAKING,
         ConversationState.SUSPENDED,
         ConversationState.OFF,
@@ -458,6 +467,62 @@ class ConversationController(
             muteBeepStreams()
         } else {
             restoreBeepStreams()
+        }
+    }
+
+    private fun syncThinkingSoundForState(state: ConversationState) {
+        if (state == ConversationState.AWAITING_REPLY) {
+            startThinkingSound()
+        } else {
+            stopThinkingSound()
+        }
+    }
+
+    private fun startThinkingSound() {
+        if (thinkingPlayer != null) return
+        var player: MediaPlayer? = null
+        try {
+            val afd = appContext.resources.openRawResourceFd(R.raw.thinking_chime) ?: return
+            val mp = afd.use { descriptor ->
+                MediaPlayer().also { created ->
+                    player = created
+                    created.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build(),
+                    )
+                    created.setDataSource(descriptor.fileDescriptor, descriptor.startOffset, descriptor.length)
+                }
+            }
+            mp.isLooping = true
+            mp.prepare()
+            mp.start()
+            thinkingPlayer = mp
+        } catch (_: Exception) {
+            try {
+                player?.release()
+            } catch (_: Exception) {
+                // Ignore release errors after failed MediaPlayer startup.
+            }
+            thinkingPlayer = null
+        }
+    }
+
+    private fun stopThinkingSound() {
+        val player = thinkingPlayer ?: return
+        thinkingPlayer = null
+        try {
+            if (player.isPlaying) {
+                player.stop()
+            }
+        } catch (_: Exception) {
+            // Ignore stop errors if player is already stopped or in an error state.
+        }
+        try {
+            player.release()
+        } catch (_: Exception) {
+            // Ignore release errors on teardown.
         }
     }
 
@@ -493,6 +558,7 @@ class ConversationController(
         sendGeneration += 1L
         currentSessionPreferOffline = false
         destroyRecognizer()
+        stopThinkingSound()
         cancelAllTimers()
         if (NativeMedia.speechObserver === speechObserver) {
             NativeMedia.speechObserver = null
