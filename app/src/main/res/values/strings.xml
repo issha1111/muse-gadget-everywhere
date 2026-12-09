@@ -230,6 +230,7 @@
     <string name="conv_notif_channel">Conversation mode</string>
     <string name="conv_notif_stop">Stop</string>
     <string name="conv_state_off">Conversation mode off</string>
+    <string name="conv_state_standby_waiting">Standing by — say the wake word to talk</string>
     <string name="conv_state_listening">Listening…</string>
     <string name="conv_state_thinking">Thinking…</string>
     <string name="conv_state_speaking">Speaking…</string>
@@ -245,7 +246,7 @@
     <string name="conv_msg_unrecoverable_error">Conversation mode stopped (speech error %1$d).</string>
     <string name="conv_msg_too_many_errors">Speech recognition is unstable; conversation mode stopped (error %1$d).</string>
     <string name="conv_msg_idle_timeout">Conversation mode stopped automatically after inactivity.</string>
-    <string name="conv_msg_stopped_by_voice">Conversation mode stopped by voice command.</string>
+    <string name="conv_msg_stopped_by_voice">Stopped by voice command. Back to standby — say the wake word to talk again.</string>
     <string name="conv_msg_offline_unavailable">Offline speech recognition is unavailable; Japanese language pack may not be installed.</string>
     <string name="conv_msg_start_failed">Could not start conversation service.</string>
     <string name="conv_diag_title">Conversation diagnostics</string>

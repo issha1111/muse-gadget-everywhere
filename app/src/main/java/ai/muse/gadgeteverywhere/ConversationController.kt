@@ -40,6 +40,7 @@ class ConversationController(
     data class UiState(
         val state: ConversationState = ConversationState.OFF,
         val avatarState: AvatarState = AvatarState.IDLE,
+        val activated: Boolean = false,
         val partialTranscript: String = "",
         val rmsDb: Float = 0f,
         val message: ConversationMessage? = null,
@@ -174,6 +175,7 @@ class ConversationController(
         var nextUi = uiState.copy(
             state = step.state,
             avatarState = step.state.avatarState,
+            activated = machine.currentSnapshot().activated,
         )
         if (step.state != ConversationState.LISTENING && step.state != ConversationState.SENDING) {
             nextUi = nextUi.copy(partialTranscript = "", rmsDb = 0f)
@@ -205,6 +207,7 @@ class ConversationController(
                         messageSeq = messageSeqCounter.incrementAndGet(),
                     )
                 }
+                ConversationEffect.SpeakConfirmation -> speakConfirmation()
             }
         }
 
@@ -304,7 +307,7 @@ class ConversationController(
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
         // Reduce silent-restart frequency; some recognizer implementations ignore these
         // extras (DESIGN §3.4), so multi-stream beep muting is the primary beep countermeasure.
@@ -354,11 +357,10 @@ class ConversationController(
 
         override fun onResults(results: Bundle) {
             if (released || generation != recognizerGeneration) return
-            val text = results
+            val candidates = results
                 .getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
-                .orEmpty()
-            dispatch(ConversationEvent.Results(text), "Results")
+                ?: emptyList()
+            dispatch(ConversationEvent.Results(candidates), "Results")
         }
 
         override fun onPartialResults(partialResults: Bundle) {
@@ -396,6 +398,17 @@ class ConversationController(
             val delivery = payload?.optString("delivery", "")?.ifEmpty { null }
                 ?: if (payload?.optString("status") == "deduplicated") "queued" else null
             dispatch(ConversationEvent.SendResult(ok = ok && delivery != null, delivery = delivery), "SendResult")
+        }
+    }
+
+    private fun speakConfirmation() {
+        try {
+            val params = JSONObject()
+                .put("text", WAKE_CONFIRMATION_TEXT)
+                .put("language", languageTag)
+            LocalClient.execute(appContext, "speech.say", params) {}
+        } catch (_: Exception) {
+            // If bridge/TTS is unavailable, the machine's fallback START timer restarts listening.
         }
     }
 
@@ -501,6 +514,7 @@ class ConversationController(
         const val DEFAULT_LANGUAGE_TAG = "ja-JP"
         const val SOURCE_CONVERSATION_MODE = "conversation_mode"
         const val REPLY_HINT_SPEECH_SAY = "speech.say"
+        private const val WAKE_CONFIRMATION_TEXT = "はい"
         private const val SPEECH_INPUT_MINIMUM_LENGTH_MS = 15_000L
         private const val SPEECH_INPUT_COMPLETE_SILENCE_MS = 4_000L
         private const val SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_MS = 3_000L

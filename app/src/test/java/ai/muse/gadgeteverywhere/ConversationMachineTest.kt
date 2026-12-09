@@ -2,6 +2,8 @@ package ai.muse.gadgeteverywhere
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -17,8 +19,37 @@ class ConversationMachineTest {
             nowMs = nowMs,
         )
         assertEquals(ConversationState.STANDBY, toggle.state)
+        assertFalse(machine.currentSnapshot().activated)
         val start = machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START), nowMs = nowMs)
         assertEquals(ConversationState.LISTENING, start.state)
+        assertFalse(machine.currentSnapshot().activated)
+    }
+
+    private fun activateViaWakeWord(machine: ConversationMachine, nowMs: Long = 1_000L) {
+        val wake = machine.onEvent(ConversationEvent.Results("よしだ"), nowMs = nowMs)
+        assertEquals(ConversationState.STANDBY, wake.state)
+        assertTrue(machine.currentSnapshot().activated)
+        assertTrue(wake.effects.contains(ConversationEffect.SpeakConfirmation))
+        val ttsStart = machine.onEvent(ConversationEvent.TtsStart("wake-confirm", "はい"), nowMs = nowMs + 10L)
+        assertEquals(ConversationState.SPEAKING, ttsStart.state)
+        val ttsDone = machine.onEvent(ConversationEvent.TtsDone("wake-confirm"), nowMs = nowMs + 20L)
+        assertEquals(ConversationState.SPEAKING, ttsDone.state)
+        val tail = machine.onEvent(
+            ConversationEvent.TimerFired(ConversationTimer.TAIL_GUARD),
+            nowMs = nowMs + 20L + machine.config.tailGuardMs,
+        )
+        assertEquals(ConversationState.STANDBY, tail.state)
+        val listening = machine.onEvent(
+            ConversationEvent.TimerFired(ConversationTimer.START),
+            nowMs = nowMs + 20L + machine.config.tailGuardMs,
+        )
+        assertEquals(ConversationState.LISTENING, listening.state)
+        assertTrue(machine.currentSnapshot().activated)
+    }
+
+    private fun startAndActivateToListening(machine: ConversationMachine, nowMs: Long = 1_000L) {
+        startToListening(machine, nowMs = nowMs)
+        activateViaWakeWord(machine, nowMs = nowMs)
     }
 
     // --- Row 1: OFF + ToggleOn ---
@@ -64,6 +95,8 @@ class ConversationMachineTest {
             nowMs = 1_000L,
         )
         assertEquals(ConversationState.STANDBY, res.state)
+        assertFalse(machine.currentSnapshot().activated)
+        assertEquals(120_000L, machine.config.idleTimeoutMs)
         assertTrue(res.effects.contains(ConversationEffect.SetAvatar(AvatarState.LISTENING)))
         assertTrue(res.effects.contains(ConversationEffect.Schedule(ConversationTimer.START, 0L)))
         assertTrue(
@@ -84,15 +117,17 @@ class ConversationMachineTest {
         )
         for (stopEvent in events) {
             val machine = ConversationMachine()
-            startToListening(machine)
+            startAndActivateToListening(machine)
             // Accumulate an error before stopping to verify reset.
             machine.onEvent(ConversationEvent.RecognizerError(ConversationErrors.CLIENT))
             assertEquals(ConversationState.RECOVERING, machine.state)
             assertEquals(1, machine.consecutiveErrors)
+            assertTrue(machine.currentSnapshot().activated)
 
             val res = machine.onEvent(stopEvent)
             assertEquals(ConversationState.OFF, res.state)
             assertEquals(0, machine.consecutiveErrors)
+            assertFalse(machine.currentSnapshot().activated)
             assertTrue(res.effects.contains(ConversationEffect.CancelRecognizer))
             assertTrue(res.effects.contains(ConversationEffect.CancelTimers))
             assertTrue(res.effects.contains(ConversationEffect.SetAvatar(AvatarState.IDLE)))
@@ -129,8 +164,8 @@ class ConversationMachineTest {
     @Test
     fun validResultsEnterSendingAndEmitSend() {
         val machine = ConversationMachine()
-        startToListening(machine, nowMs = 1_000L)
-        machine.onEvent(ConversationEvent.ReadyForSpeech, nowMs = 1_100L)
+        startAndActivateToListening(machine, nowMs = 1_000L)
+        machine.onEvent(ConversationEvent.ReadyForSpeech, nowMs = 1_900L)
 
         val res = machine.onEvent(ConversationEvent.Results("  今日の天気を教えて  "), nowMs = 2_000L)
         assertEquals(ConversationState.SENDING, res.state)
@@ -147,7 +182,7 @@ class ConversationMachineTest {
     @Test
     fun emptyOrTooShortResultsRestartQuietlyWithoutErrorCount() {
         val machine = ConversationMachine()
-        startToListening(machine)
+        startAndActivateToListening(machine)
 
         for (ignored in listOf("", "   ", "あ", "あ。", "!", "a.")) {
             val res = machine.onEvent(ConversationEvent.Results(ignored))
@@ -269,7 +304,7 @@ class ConversationMachineTest {
     @Test
     fun validResultResetsConsecutiveErrorCounter() {
         val machine = ConversationMachine()
-        startToListening(machine)
+        startAndActivateToListening(machine)
 
         repeat(4) {
             machine.onEvent(ConversationEvent.RecognizerError(ConversationErrors.NETWORK))
@@ -287,7 +322,7 @@ class ConversationMachineTest {
     @Test
     fun sendResultQueuedEntersAwaitingReplyWith45sTimeout() {
         val machine = ConversationMachine()
-        startToListening(machine)
+        startAndActivateToListening(machine)
         machine.onEvent(ConversationEvent.Results("電気をつけて"))
         assertEquals(ConversationState.SENDING, machine.state)
 
@@ -303,11 +338,12 @@ class ConversationMachineTest {
     @Test
     fun sendResultLocalTurnsConversationModeOff() {
         val machine = ConversationMachine()
-        startToListening(machine)
+        startAndActivateToListening(machine)
         machine.onEvent(ConversationEvent.Results("音楽を流して"))
 
         val res = machine.onEvent(ConversationEvent.SendResult(ok = true, delivery = "local"))
         assertEquals(ConversationState.OFF, res.state)
+        assertFalse(machine.currentSnapshot().activated)
         assertTrue(res.effects.contains(ConversationEffect.CancelRecognizer))
         assertTrue(res.effects.contains(ConversationEffect.CancelTimers))
         assertTrue(res.effects.contains(ConversationEffect.ShowMessage(ConversationMessage.FORWARDING_OFF)))
@@ -316,7 +352,7 @@ class ConversationMachineTest {
     @Test
     fun sendResultFailureEntersRecoveringWithNetworkBackoff() {
         val machine = ConversationMachine()
-        startToListening(machine)
+        startAndActivateToListening(machine)
         machine.onEvent(ConversationEvent.Results("テスト発話"))
 
         val res = machine.onEvent(ConversationEvent.SendResult(ok = false, delivery = null))
@@ -336,7 +372,7 @@ class ConversationMachineTest {
     fun ttsStartFromActiveStatesCancelsRecognizerAndEntersSpeaking() {
         // From AWAITING_REPLY
         val m1 = ConversationMachine()
-        startToListening(m1)
+        startAndActivateToListening(m1)
         m1.onEvent(ConversationEvent.Results("おはよう"))
         m1.onEvent(ConversationEvent.SendResult(ok = true, delivery = "queued"))
         val r1 = m1.onEvent(ConversationEvent.TtsStart("u1", "おはようございます"))
@@ -375,7 +411,7 @@ class ConversationMachineTest {
     @Test
     fun replyTimeoutShowsNoReplyAndResumesListening() {
         val machine = ConversationMachine()
-        startToListening(machine)
+        startAndActivateToListening(machine)
         machine.onEvent(ConversationEvent.Results("返事あるかな"))
         machine.onEvent(ConversationEvent.SendResult(ok = true, delivery = "queued"))
 
@@ -390,7 +426,7 @@ class ConversationMachineTest {
     @Test
     fun splitTtsResponseCancelsTailGuardAndResumesAfterFinalUtterance() {
         val machine = ConversationMachine()
-        startToListening(machine, nowMs = 1_000L)
+        startAndActivateToListening(machine, nowMs = 1_000L)
         machine.onEvent(ConversationEvent.Results("天気教えて"), nowMs = 2_000L)
         machine.onEvent(ConversationEvent.SendResult(ok = true, delivery = "queued"), nowMs = 2_100L)
 
@@ -483,25 +519,48 @@ class ConversationMachineTest {
         )
     }
 
-    // --- Row 20: IdleTimeout ---
+    // --- Row 20: IdleTimeout (active-mode deactivation only, never OFF) ---
 
     @Test
-    fun idleTimeoutTurnsModeOffFromAnyActiveState() {
+    fun idleTimeoutDeactivatesWithoutTurningOffAndIsNoOpWhenGated() {
         val machine = ConversationMachine()
-        startToListening(machine)
+        startAndActivateToListening(machine, nowMs = 1_000L)
+        assertTrue(machine.currentSnapshot().activated)
 
-        val res = machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.IDLE_TIMEOUT))
-        assertEquals(ConversationState.OFF, res.state)
-        assertTrue(res.effects.contains(ConversationEffect.CancelRecognizer))
-        assertTrue(res.effects.contains(ConversationEffect.CancelTimers))
-        assertTrue(res.effects.contains(ConversationEffect.ShowMessage(ConversationMessage.IDLE_TIMEOUT)))
+        val res = machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.IDLE_TIMEOUT), nowMs = 122_000L)
+        assertEquals(ConversationState.LISTENING, res.state)
+        assertFalse(machine.currentSnapshot().activated)
+        assertTrue(res.effects.isEmpty())
 
-        // Also test explicit IdleTimeout event
+        // Subsequent plain utterance is gated again.
+        val gated = machine.onEvent(ConversationEvent.Results("こんにちは"), nowMs = 123_000L)
+        assertEquals(ConversationState.STANDBY, gated.state)
+        assertFalse(machine.currentSnapshot().activated)
+        assertTrue(gated.effects.none { it is ConversationEffect.Send })
+
+        // Explicit IdleTimeout event during SENDING deactivates without disrupting in-flight work.
         val m2 = ConversationMachine()
-        startToListening(m2)
-        val res2 = m2.onEvent(ConversationEvent.IdleTimeout)
-        assertEquals(ConversationState.OFF, res2.state)
-        assertTrue(res2.effects.contains(ConversationEffect.ShowMessage(ConversationMessage.IDLE_TIMEOUT)))
+        startAndActivateToListening(m2, nowMs = 1_000L)
+        m2.onEvent(ConversationEvent.Results("天気を教えて"), nowMs = 2_000L)
+        assertEquals(ConversationState.SENDING, m2.state)
+        val res2 = m2.onEvent(ConversationEvent.IdleTimeout, nowMs = 122_000L)
+        assertEquals(ConversationState.SENDING, res2.state)
+        assertFalse(m2.currentSnapshot().activated)
+        assertTrue(res2.effects.isEmpty())
+
+        // Idle timeout while already gated is a no-op (for both TimerFired and IdleTimeout).
+        val m3 = ConversationMachine()
+        startToListening(m3, nowMs = 1_000L)
+        assertFalse(m3.currentSnapshot().activated)
+        val noop1 = m3.onEvent(ConversationEvent.TimerFired(ConversationTimer.IDLE_TIMEOUT), nowMs = 122_000L)
+        assertEquals(ConversationState.LISTENING, noop1.state)
+        assertFalse(m3.currentSnapshot().activated)
+        assertTrue(noop1.effects.isEmpty())
+
+        val noop2 = m3.onEvent(ConversationEvent.IdleTimeout, nowMs = 123_000L)
+        assertEquals(ConversationState.LISTENING, noop2.state)
+        assertFalse(m3.currentSnapshot().activated)
+        assertTrue(noop2.effects.isEmpty())
     }
 
     // --- §3.5 Self-speech echo rejection ---
@@ -509,7 +568,7 @@ class ConversationMachineTest {
     @Test
     fun selfSpeechEchoIsRejectedWithinFiveSecondsAndAcceptedAfter() {
         val machine = ConversationMachine()
-        startToListening(machine, nowMs = 1_000L)
+        startAndActivateToListening(machine, nowMs = 1_000L)
         machine.onEvent(ConversationEvent.TtsStart("u1", "今日の東京は晴れです。"), nowMs = 2_000L)
         machine.onEvent(ConversationEvent.TtsDone("u1"), nowMs = 5_000L)
         machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.TAIL_GUARD), nowMs = 5_800L)
@@ -536,7 +595,7 @@ class ConversationMachineTest {
 
         // After 5s window expires, even identical text is accepted
         val m2 = ConversationMachine()
-        startToListening(m2, nowMs = 1_000L)
+        startAndActivateToListening(m2, nowMs = 1_000L)
         m2.onEvent(ConversationEvent.TtsStart("u2", "今日の東京は晴れです"), nowMs = 2_000L)
         m2.onEvent(ConversationEvent.TtsDone("u2"), nowMs = 5_000L)
         m2.onEvent(ConversationEvent.TimerFired(ConversationTimer.TAIL_GUARD), nowMs = 5_800L)
@@ -546,10 +605,10 @@ class ConversationMachineTest {
         assertEquals(ConversationState.SENDING, afterWindow.state)
     }
 
-    // --- Voice stop commands (local OFF without sending to Muse) ---
+    // --- Voice stop commands (return to gated STANDBY without sending to Muse) ---
 
     @Test
-    fun stopCommandsShutDownLocallyWithoutSendEffect() {
+    fun stopCommandsReturnToGatedStandbyWithoutSendEffect() {
         val matchingInputs = listOf(
             "停止",
             "とめて",
@@ -565,24 +624,41 @@ class ConversationMachineTest {
             assertTrue("Expected stop command match for '$input'", ConversationMachine.isStopCommand(input))
 
             val machine = ConversationMachine()
-            startToListening(machine, nowMs = 1_000L)
-            // Accumulate a transient error first to confirm counters are reset on shutdown.
-            machine.onEvent(ConversationEvent.RecognizerError(ConversationErrors.CLIENT), nowMs = 1_500L)
-            machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START), nowMs = 2_000L)
+            startAndActivateToListening(machine, nowMs = 1_000L)
+            // Accumulate a transient error first to confirm counters are reset on return to standby.
+            machine.onEvent(ConversationEvent.RecognizerError(ConversationErrors.CLIENT), nowMs = 2_000L)
+            machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START), nowMs = 2_500L)
             assertEquals(ConversationState.LISTENING, machine.state)
             assertEquals(1, machine.consecutiveErrors)
+            assertTrue(machine.currentSnapshot().activated)
 
-            val res = machine.onEvent(ConversationEvent.Results(input), nowMs = 2_500L)
-            assertEquals("Expected OFF for '$input'", ConversationState.OFF, res.state)
+            val res = machine.onEvent(ConversationEvent.Results(input), nowMs = 3_000L)
+            assertEquals("Expected STANDBY for '$input'", ConversationState.STANDBY, res.state)
+            assertFalse("Expected deactivated after '$input'", machine.currentSnapshot().activated)
             assertEquals(0, machine.consecutiveErrors)
+            assertEquals(0, machine.currentSnapshot().networkErrorStreak)
+            assertTrue(res.effects.contains(ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG)))
             assertTrue(res.effects.contains(ConversationEffect.CancelRecognizer))
-            assertTrue(res.effects.contains(ConversationEffect.CancelTimers))
-            assertTrue(res.effects.contains(ConversationEffect.SetAvatar(AvatarState.IDLE)))
+            assertTrue(res.effects.contains(ConversationEffect.CancelTimer(ConversationTimer.IDLE_TIMEOUT)))
+            assertTrue(res.effects.contains(ConversationEffect.SetAvatar(AvatarState.LISTENING)))
             assertTrue(res.effects.contains(ConversationEffect.ShowMessage(ConversationMessage.STOPPED_BY_VOICE)))
+            assertTrue(
+                res.effects.contains(
+                    ConversationEffect.Schedule(ConversationTimer.START, machine.config.silenceRestartDelayMs),
+                ),
+            )
             assertTrue(
                 "Stop command '$input' must never emit Send",
                 res.effects.none { it is ConversationEffect.Send },
             )
+
+            // Following plain utterance after restarting listening must be gated again.
+            val relisten = machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START), nowMs = 3_300L)
+            assertEquals(ConversationState.LISTENING, relisten.state)
+            val followUp = machine.onEvent(ConversationEvent.Results("明日の天気は"), nowMs = 3_800L)
+            assertEquals(ConversationState.STANDBY, followUp.state)
+            assertFalse(machine.currentSnapshot().activated)
+            assertTrue(followUp.effects.none { it is ConversationEffect.Send })
         }
     }
 
@@ -598,7 +674,7 @@ class ConversationMachineTest {
             assertFalse("Expected non-match for '$input'", ConversationMachine.isStopCommand(input))
 
             val machine = ConversationMachine()
-            startToListening(machine, nowMs = 1_000L)
+            startAndActivateToListening(machine, nowMs = 1_000L)
             val res = machine.onEvent(ConversationEvent.Results(input), nowMs = 2_000L)
             assertEquals("Expected SENDING for '$input'", ConversationState.SENDING, res.state)
             assertTrue(res.effects.contains(ConversationEffect.CancelRecognizer))
@@ -614,18 +690,182 @@ class ConversationMachineTest {
     @Test
     fun stopCommandIsCheckedBeforeEchoFilter() {
         val machine = ConversationMachine()
-        startToListening(machine, nowMs = 1_000L)
+        startAndActivateToListening(machine, nowMs = 1_000L)
         machine.onEvent(ConversationEvent.TtsStart("u1", "停止と言ってください。"), nowMs = 2_000L)
         machine.onEvent(ConversationEvent.TtsDone("u1"), nowMs = 4_000L)
         machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.TAIL_GUARD), nowMs = 4_800L)
         machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START), nowMs = 4_800L)
         assertEquals(ConversationState.LISTENING, machine.state)
 
-        // Even within the 5-second post-TTS echo window, an exact stop command stops locally.
+        // Even within the 5-second post-TTS echo window, an exact stop command returns to gated standby.
         val res = machine.onEvent(ConversationEvent.Results("停止。"), nowMs = 5_500L)
-        assertEquals(ConversationState.OFF, res.state)
+        assertEquals(ConversationState.STANDBY, res.state)
+        assertFalse(machine.currentSnapshot().activated)
         assertTrue(res.effects.contains(ConversationEffect.ShowMessage(ConversationMessage.STOPPED_BY_VOICE)))
         assertTrue(res.effects.none { it is ConversationEffect.Send })
+    }
+
+    // --- Wake-word standby gate (「よしだ」) ---
+
+    @Test
+    fun matchWakeWordMatchesAllPrefixFormsExtractsRemainderAndRejectsNonMatches() {
+        val allPrefixes = listOf(
+            "おいよしだちゃーん",
+            "おいよしだちゃん",
+            "おいよしださん",
+            "おいよしだ",
+            "よしだちゃーん",
+            "よしだちゃん",
+            "よしださん",
+            "よしだ",
+            "よしちゃん",
+            "よしさん",
+        )
+        for (prefix in allPrefixes) {
+            val match = ConversationMachine.matchWakeWord(listOf(prefix))
+            assertNotNull("Expected wake match for '$prefix'", match)
+            assertEquals("Expected empty remainder for '$prefix'", "", match!!.remainder)
+        }
+
+        // Longest prefix wins before shorter roots.
+        val longest = ConversationMachine.matchWakeWord(listOf("おいよしだちゃーんおはよう"))
+        assertNotNull(longest)
+        assertEquals("おはよう", longest!!.remainder)
+
+        // Remainder extraction preserves raw text and normalizes cleanly.
+        val kanjiRemainder = ConversationMachine.matchWakeWord(listOf("よしださん、明日の天気は"))
+        assertNotNull(kanjiRemainder)
+        assertEquals("、明日の天気は", kanjiRemainder!!.remainder)
+        assertEquals("明日の天気は", ConversationMachine.normalizeText(kanjiRemainder.remainder))
+
+        val hiraganaRemainder = ConversationMachine.matchWakeWord(listOf("よしださん、あしたのてんきは"))
+        assertNotNull(hiraganaRemainder)
+        assertEquals("、あしたのてんきは", hiraganaRemainder!!.remainder)
+        assertEquals("あしたのてんきは", ConversationMachine.normalizeText(hiraganaRemainder.remainder))
+
+        val spacedRemainder = ConversationMachine.matchWakeWord(listOf("おい、よしださん 明日の天気は"))
+        assertNotNull(spacedRemainder)
+        assertEquals("明日の天気は", spacedRemainder!!.remainder)
+
+        // Non-matches: bare よし, prefix-like non-form, mid-utterance, empty/blank, invalid おい combo.
+        assertNull(ConversationMachine.matchWakeWord(listOf("よし")))
+        assertNull(ConversationMachine.matchWakeWord(listOf("よしいくか")))
+        assertNull(ConversationMachine.matchWakeWord(listOf("あしたはよしださんに会う")))
+        assertNull(ConversationMachine.matchWakeWord(emptyList()))
+        assertNull(ConversationMachine.matchWakeWord(listOf("", "   ")))
+        assertNull(ConversationMachine.matchWakeWord(listOf("おいよしちゃん")))
+    }
+
+    @Test
+    fun gatedStandbyIgnoresPlainAndStopResultsWithQuietRestart() {
+        val machine = ConversationMachine()
+        startToListening(machine, nowMs = 1_000L)
+
+        val plain = machine.onEvent(ConversationEvent.Results("明日の天気を教えて"), nowMs = 2_000L)
+        assertEquals(ConversationState.STANDBY, plain.state)
+        assertFalse(machine.currentSnapshot().activated)
+        assertEquals(0, machine.consecutiveErrors)
+        assertTrue(plain.effects.contains(ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG)))
+        assertTrue(plain.effects.contains(ConversationEffect.CancelRecognizer))
+        assertTrue(
+            plain.effects.contains(
+                ConversationEffect.Schedule(ConversationTimer.START, machine.config.silenceRestartDelayMs),
+            ),
+        )
+        assertTrue(plain.effects.none { it is ConversationEffect.Send })
+        assertTrue(plain.effects.none { it == ConversationEffect.SpeakConfirmation })
+
+        // Stop words have no effect while gated.
+        machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START), nowMs = 2_300L)
+        val gatedStop = machine.onEvent(ConversationEvent.Results("停止"), nowMs = 2_800L)
+        assertEquals(ConversationState.STANDBY, gatedStop.state)
+        assertFalse(machine.currentSnapshot().activated)
+        assertTrue(gatedStop.effects.none { it is ConversationEffect.ShowMessage })
+        assertTrue(gatedStop.effects.none { it is ConversationEffect.Send })
+    }
+
+    @Test
+    fun wakeOnlyActivatesWithSpeakConfirmationAndFallbackTimer() {
+        val machine = ConversationMachine()
+        startToListening(machine, nowMs = 1_000L)
+
+        val wake = machine.onEvent(ConversationEvent.Results("よしだ"), nowMs = 2_000L)
+        assertEquals(ConversationState.STANDBY, wake.state)
+        assertTrue(machine.currentSnapshot().activated)
+        assertEquals(3_000L, machine.config.wakeConfirmFallbackMs)
+        assertTrue(wake.effects.contains(ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG)))
+        assertTrue(wake.effects.contains(ConversationEffect.CancelRecognizer))
+        assertTrue(wake.effects.contains(ConversationEffect.SetAvatar(AvatarState.LISTENING)))
+        assertTrue(wake.effects.contains(ConversationEffect.SpeakConfirmation))
+        assertTrue(
+            wake.effects.contains(
+                ConversationEffect.Schedule(ConversationTimer.START, machine.config.wakeConfirmFallbackMs),
+            ),
+        )
+        assertTrue(
+            wake.effects.contains(
+                ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, machine.config.idleTimeoutMs),
+            ),
+        )
+        assertTrue(wake.effects.none { it is ConversationEffect.Send })
+
+        // Fallback timer restarts listening in active mode even if TTS never starts.
+        val fallback = machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START), nowMs = 5_000L)
+        assertEquals(ConversationState.LISTENING, fallback.state)
+        assertTrue(machine.currentSnapshot().activated)
+
+        // Wake word with punctuation/too-short remainder also activates only without Send.
+        val m2 = ConversationMachine()
+        startToListening(m2, nowMs = 1_000L)
+        val shortRem = m2.onEvent(ConversationEvent.Results("よしださん、あ"), nowMs = 2_000L)
+        assertEquals(ConversationState.STANDBY, shortRem.state)
+        assertTrue(m2.currentSnapshot().activated)
+        assertTrue(shortRem.effects.contains(ConversationEffect.SpeakConfirmation))
+        assertTrue(shortRem.effects.none { it is ConversationEffect.Send })
+    }
+
+    @Test
+    fun wakeWordWithContentActivatesAndSendsRemainderImmediately() {
+        val machine = ConversationMachine()
+        startToListening(machine, nowMs = 1_000L)
+
+        val res = machine.onEvent(ConversationEvent.Results("よしださん明日の天気は"), nowMs = 2_000L)
+        assertEquals(ConversationState.SENDING, res.state)
+        assertTrue(machine.currentSnapshot().activated)
+        assertEquals(0, machine.consecutiveErrors)
+        assertTrue(res.effects.contains(ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG)))
+        assertTrue(res.effects.contains(ConversationEffect.CancelRecognizer))
+        assertTrue(res.effects.contains(ConversationEffect.SetAvatar(AvatarState.THINKING)))
+        assertTrue(
+            res.effects.contains(
+                ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, machine.config.idleTimeoutMs),
+            ),
+        )
+        assertTrue(res.effects.contains(ConversationEffect.Send("明日の天気は")))
+        assertTrue(res.effects.none { it == ConversationEffect.SpeakConfirmation })
+    }
+
+    @Test
+    fun wakeWordMatchOnSecondCandidateActivates() {
+        // Wake-only match on 2nd candidate.
+        val m1 = ConversationMachine()
+        startToListening(m1, nowMs = 1_000L)
+        val r1 = m1.onEvent(ConversationEvent.Results(listOf("吉田", "よしだ")), nowMs = 2_000L)
+        assertEquals(ConversationState.STANDBY, r1.state)
+        assertTrue(m1.currentSnapshot().activated)
+        assertTrue(r1.effects.contains(ConversationEffect.SpeakConfirmation))
+        assertTrue(r1.effects.none { it is ConversationEffect.Send })
+
+        // Wake + content match on 2nd candidate.
+        val m2 = ConversationMachine()
+        startToListening(m2, nowMs = 1_000L)
+        val r2 = m2.onEvent(
+            ConversationEvent.Results(listOf("吉田さん明日の天気は", "よしださん明日の天気は")),
+            nowMs = 2_000L,
+        )
+        assertEquals(ConversationState.SENDING, r2.state)
+        assertTrue(m2.currentSnapshot().activated)
+        assertTrue(r2.effects.contains(ConversationEffect.Send("明日の天気は")))
     }
 
     // --- Automatic offline speech recognition fallback ---

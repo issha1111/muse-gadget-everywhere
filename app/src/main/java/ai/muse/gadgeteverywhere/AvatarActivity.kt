@@ -576,6 +576,7 @@ class AvatarActivity : Activity() {
 
     private fun applyConversationUi(ui: ConversationController.UiState) {
         val stateChanged = conversationUi.state != ui.state
+        val activatedChanged = conversationUi.activated != ui.activated
         conversationUi = ui
         setAvatarState(ui.avatarState)
 
@@ -610,6 +611,15 @@ class AvatarActivity : Activity() {
 
         // State-specific overlay badge (§3.7).
         when (ui.state) {
+            ConversationState.STANDBY, ConversationState.LISTENING -> {
+                overlayBadge.visibility = View.VISIBLE
+                overlayWarningDot.visibility = View.GONE
+                overlayPulseRow.visibility = View.GONE
+                overlayText.setText(
+                    if (ui.activated) R.string.conv_state_listening else R.string.conv_state_standby_waiting,
+                )
+            }
+
             ConversationState.RECOVERING -> {
                 overlayBadge.visibility = View.VISIBLE
                 overlayWarningDot.visibility = View.VISIBLE
@@ -658,6 +668,8 @@ class AvatarActivity : Activity() {
 
         if (stateChanged) {
             syncOverlayAnimation()
+            updateConnectionStatus()
+        } else if (activatedChanged) {
             updateConnectionStatus()
         }
     }
@@ -932,7 +944,8 @@ class AvatarActivity : Activity() {
         if (SystemClock.elapsedRealtime() < transientStatusUntilMs) return
         val label = if (conversationUi.isActive) {
             when (conversationUi.state) {
-                ConversationState.STANDBY, ConversationState.LISTENING -> R.string.conv_state_listening
+                ConversationState.STANDBY, ConversationState.LISTENING ->
+                    if (conversationUi.activated) R.string.conv_state_listening else R.string.conv_state_standby_waiting
                 ConversationState.SENDING, ConversationState.AWAITING_REPLY -> R.string.conv_state_thinking
                 ConversationState.SPEAKING -> R.string.conv_state_speaking
                 ConversationState.RECOVERING -> R.string.conv_state_recovering

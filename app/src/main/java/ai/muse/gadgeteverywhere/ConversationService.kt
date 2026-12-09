@@ -117,6 +117,7 @@ class ConversationService : Service() {
     private var controller: ConversationController? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotifiedState: ConversationState? = null
+    private var lastNotifiedActivated: Boolean? = null
     private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -180,6 +181,7 @@ class ConversationService : Service() {
                 currentUiState.copy(
                     state = ConversationState.OFF,
                     avatarState = AvatarState.IDLE,
+                    activated = false,
                     partialTranscript = "",
                     rmsDb = 0f,
                 ),
@@ -200,7 +202,7 @@ class ConversationService : Service() {
     private fun handleUiState(ui: ConversationController.UiState) {
         publishUiState(ui)
         if (stopping || !ui.isActive) return
-        if (ui.state != lastNotifiedState) {
+        if (ui.state != lastNotifiedState || ui.activated != lastNotifiedActivated) {
             refreshWakeLock()
             updateNotification(ui.state)
         }
@@ -226,6 +228,7 @@ class ConversationService : Service() {
             startForeground(NOTIFICATION_ID, note)
         }
         lastNotifiedState = state
+        lastNotifiedActivated = currentUiState.activated
         true
     } catch (e: RuntimeException) {
         Log.w(TAG, "startForeground failed: ${e.javaClass.simpleName}")
@@ -239,6 +242,7 @@ class ConversationService : Service() {
             val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             manager.notify(NOTIFICATION_ID, buildNotification(state))
             lastNotifiedState = state
+            lastNotifiedActivated = currentUiState.activated
         } catch (_: RuntimeException) {
             // Non-fatal notification refresh failure.
         }
@@ -260,7 +264,8 @@ class ConversationService : Service() {
         }
 
         val statusLabel = when (state) {
-            ConversationState.STANDBY, ConversationState.LISTENING -> R.string.conv_state_listening
+            ConversationState.STANDBY, ConversationState.LISTENING ->
+                if (currentUiState.activated) R.string.conv_state_listening else R.string.conv_state_standby_waiting
             ConversationState.SENDING, ConversationState.AWAITING_REPLY -> R.string.conv_state_thinking
             ConversationState.SPEAKING -> R.string.conv_state_speaking
             ConversationState.RECOVERING -> R.string.conv_state_recovering

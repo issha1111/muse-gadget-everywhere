@@ -71,7 +71,9 @@ sealed class ConversationEvent {
     data object Destroyed : ConversationEvent()
     data class TimerFired(val timer: ConversationTimer) : ConversationEvent()
     data object ReadyForSpeech : ConversationEvent()
-    data class Results(val text: String) : ConversationEvent()
+    data class Results(val candidates: List<String>) : ConversationEvent() {
+        constructor(text: String) : this(listOf(text))
+    }
     data class RecognizerError(val errorCode: Int) : ConversationEvent()
     data class SendResult(val ok: Boolean, val delivery: String? = null) : ConversationEvent()
     data class TtsStart(val id: String, val text: String = "") : ConversationEvent()
@@ -93,6 +95,7 @@ sealed class ConversationEffect {
     data object CancelTimers : ConversationEffect()
     data class SetAvatar(val state: AvatarState) : ConversationEffect()
     data class ShowMessage(val message: ConversationMessage, val errorCode: Int? = null) : ConversationEffect()
+    data object SpeakConfirmation : ConversationEffect()
 }
 
 /**
@@ -114,7 +117,9 @@ class ConversationMachine(
         val tailGuardMs: Long = 800L,
         val speakingSafetyMs: Long = 120_000L,
         val uncoveredRestartDelayMs: Long = 500L,
-        val idleTimeoutMs: Long = 15L * 60L * 1_000L,
+        /** Active-mode idle timeout; firing deactivates the wake gate back to standby (never turns OFF). */
+        val idleTimeoutMs: Long = 120_000L,
+        val wakeConfirmFallbackMs: Long = 3_000L,
         val maxConsecutiveErrors: Int = 5,
         val minTranscriptLength: Int = 2,
         val echoWindowMs: Long = 5_000L,
@@ -129,7 +134,11 @@ class ConversationMachine(
         val inTailGuard: Boolean = false,
         val lastSpokenUtterances: List<String> = emptyList(),
         val echoWindowStartMs: Long? = null,
+        val activated: Boolean = false,
     )
+
+    /** Result of matching a wake-word prefix against recognition candidates. */
+    data class WakeMatch(val remainder: String)
 
     data class StepResult(
         val previousState: ConversationState,
@@ -161,6 +170,19 @@ class ConversationMachine(
     companion object {
         private const val MAX_LEVENSHTEIN_CHARS = 512
         private val STOP_COMMANDS = setOf("停止", "とめて", "ストップ", "終了")
+        // Normalized wake-word prefixes, sorted longest-first so suffixed forms match before shorter roots.
+        private val WAKE_PREFIXES = listOf(
+            "おいよしだちゃーん",
+            "おいよしだちゃん",
+            "おいよしださん",
+            "おいよしだ",
+            "よしだちゃーん",
+            "よしだちゃん",
+            "よしださん",
+            "よしだ",
+            "よしちゃん",
+            "よしさん",
+        ).sortedByDescending { it.length }
 
         /** Pure state transition function: (snapshot, event, nowMs, config) -> (nextSnapshot, StepResult). */
         fun reduce(
@@ -195,6 +217,7 @@ class ConversationMachine(
                     inTailGuard = false,
                     lastSpokenUtterances = emptyList(),
                     echoWindowStartMs = null,
+                    activated = false,
                 )
                 val effects = buildList {
                     add(ConversationEffect.CancelRecognizer)
@@ -247,10 +270,10 @@ class ConversationMachine(
                 -> shutdownToOff()
 
                 is ConversationEvent.IdleTimeout -> {
-                    if (prevState == ConversationState.OFF) {
-                        transition(current, emptyList())
+                    if (prevState != ConversationState.OFF && current.activated) {
+                        transition(current.copy(activated = false), emptyList())
                     } else {
-                        shutdownToOff(message = ConversationMessage.IDLE_TIMEOUT)
+                        transition(current, emptyList())
                     }
                 }
 
@@ -304,6 +327,7 @@ class ConversationMachine(
                             state = ConversationState.STANDBY,
                             consecutiveErrors = 0,
                             networkErrorStreak = 0,
+                            activated = false,
                         )
                         transition(
                             next,
@@ -322,7 +346,6 @@ class ConversationMachine(
                     nowMs = nowMs,
                     config = config,
                     transition = { next, effects, err -> transition(next, effects, err) },
-                    shutdownToOff = { msg, err, rec -> shutdownToOff(msg, err, rec) },
                     enterRecovering = { err, delay, net, msg -> enterRecovering(err, delay, net, msg) },
                 )
 
@@ -337,35 +360,103 @@ class ConversationMachine(
                 is ConversationEvent.Results -> {
                     if (prevState != ConversationState.LISTENING) {
                         transition(current, emptyList())
-                    } else if (isStopCommand(event.text)) {
-                        shutdownToOff(message = ConversationMessage.STOPPED_BY_VOICE)
-                    } else if (shouldAcceptTranscript(event.text, current, nowMs, config)) {
-                        val next = current.copy(
-                            state = ConversationState.SENDING,
-                            consecutiveErrors = 0,
-                            networkErrorStreak = 0,
-                        )
-                        transition(
-                            next,
-                            listOf(
-                                ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
-                                ConversationEffect.CancelRecognizer,
-                                ConversationEffect.SetAvatar(AvatarState.THINKING),
-                                ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, config.idleTimeoutMs),
-                                ConversationEffect.Send(event.text.trim()),
-                            ),
-                        )
+                    } else if (!current.activated) {
+                        val wakeMatch = matchWakeWord(event.candidates)
+                        if (wakeMatch == null) {
+                            // Gated standby: ignore non-wake utterances quietly without incrementing error count.
+                            val next = current.copy(state = ConversationState.STANDBY)
+                            transition(
+                                next,
+                                listOf(
+                                    ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                                    ConversationEffect.CancelRecognizer,
+                                    ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
+                                ),
+                            )
+                        } else if (wakeMatch.remainder.isNotEmpty() &&
+                            shouldAcceptTranscript(wakeMatch.remainder, current, nowMs, config)
+                        ) {
+                            val next = current.copy(
+                                state = ConversationState.SENDING,
+                                activated = true,
+                                consecutiveErrors = 0,
+                                networkErrorStreak = 0,
+                            )
+                            transition(
+                                next,
+                                listOf(
+                                    ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                                    ConversationEffect.CancelRecognizer,
+                                    ConversationEffect.SetAvatar(AvatarState.THINKING),
+                                    ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, config.idleTimeoutMs),
+                                    ConversationEffect.Send(wakeMatch.remainder),
+                                ),
+                            )
+                        } else {
+                            val next = current.copy(
+                                state = ConversationState.STANDBY,
+                                activated = true,
+                            )
+                            transition(
+                                next,
+                                listOf(
+                                    ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                                    ConversationEffect.CancelRecognizer,
+                                    ConversationEffect.SetAvatar(AvatarState.LISTENING),
+                                    ConversationEffect.SpeakConfirmation,
+                                    ConversationEffect.Schedule(ConversationTimer.START, config.wakeConfirmFallbackMs),
+                                    ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, config.idleTimeoutMs),
+                                ),
+                            )
+                        }
                     } else {
-                        // Empty, too short, or self-speech echo: restart quietly without incrementing error count.
-                        val next = current.copy(state = ConversationState.STANDBY)
-                        transition(
-                            next,
-                            listOf(
-                                ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
-                                ConversationEffect.CancelRecognizer,
-                                ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
-                            ),
-                        )
+                        val primaryText = event.candidates.firstOrNull().orEmpty()
+                        if (isStopCommand(primaryText)) {
+                            val next = current.copy(
+                                state = ConversationState.STANDBY,
+                                activated = false,
+                                consecutiveErrors = 0,
+                                networkErrorStreak = 0,
+                            )
+                            transition(
+                                next,
+                                listOf(
+                                    ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                                    ConversationEffect.CancelRecognizer,
+                                    ConversationEffect.CancelTimer(ConversationTimer.IDLE_TIMEOUT),
+                                    ConversationEffect.SetAvatar(AvatarState.LISTENING),
+                                    ConversationEffect.ShowMessage(ConversationMessage.STOPPED_BY_VOICE),
+                                    ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
+                                ),
+                            )
+                        } else if (shouldAcceptTranscript(primaryText, current, nowMs, config)) {
+                            val next = current.copy(
+                                state = ConversationState.SENDING,
+                                consecutiveErrors = 0,
+                                networkErrorStreak = 0,
+                            )
+                            transition(
+                                next,
+                                listOf(
+                                    ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                                    ConversationEffect.CancelRecognizer,
+                                    ConversationEffect.SetAvatar(AvatarState.THINKING),
+                                    ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, config.idleTimeoutMs),
+                                    ConversationEffect.Send(primaryText.trim()),
+                                ),
+                            )
+                        } else {
+                            // Empty, too short, or self-speech echo: restart quietly without incrementing error count.
+                            val next = current.copy(state = ConversationState.STANDBY)
+                            transition(
+                                next,
+                                listOf(
+                                    ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                                    ConversationEffect.CancelRecognizer,
+                                    ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
+                                ),
+                            )
+                        }
                     }
                 }
 
@@ -525,15 +616,14 @@ class ConversationMachine(
             nowMs: Long,
             config: Config,
             transition: (Snapshot, List<ConversationEffect>, Int?) -> Pair<Snapshot, StepResult>,
-            shutdownToOff: (ConversationMessage?, Int?, Int?) -> Pair<Snapshot, StepResult>,
             enterRecovering: (Int, Long, Boolean, ConversationMessage?) -> Pair<Snapshot, StepResult>,
         ): Pair<Snapshot, StepResult> {
             return when (timer) {
                 ConversationTimer.IDLE_TIMEOUT -> {
-                    if (current.state == ConversationState.OFF) {
-                        transition(current, emptyList(), null)
+                    if (current.state != ConversationState.OFF && current.activated) {
+                        transition(current.copy(activated = false), emptyList(), null)
                     } else {
-                        shutdownToOff(ConversationMessage.IDLE_TIMEOUT, null, null)
+                        transition(current, emptyList(), null)
                     }
                 }
 
@@ -677,6 +767,34 @@ class ConversationMachine(
          * voice stop commands ("停止", "とめて", "ストップ", "終了"). Partial matches do not match.
          */
         fun isStopCommand(rawText: String): Boolean = normalizeText(rawText) in STOP_COMMANDS
+
+        /**
+         * Match the first recognition candidate whose normalized text starts with a wake-word
+         * prefix (tested longest-first). Returns a [WakeMatch] containing the trimmed raw
+         * remainder after the matched prefix, or null if no candidate matches.
+         */
+        fun matchWakeWord(candidates: List<String>): WakeMatch? {
+            for (candidate in candidates) {
+                val normalized = normalizeText(candidate)
+                if (normalized.isEmpty()) continue
+                val matchedPrefix = WAKE_PREFIXES.firstOrNull { normalized.startsWith(it) } ?: continue
+                return WakeMatch(extractWakeRemainder(candidate, matchedPrefix))
+            }
+            return null
+        }
+
+        private fun extractWakeRemainder(raw: String, matchedPrefix: String): String {
+            for (endIdx in 1..raw.length) {
+                val prefixNorm = normalizeText(raw.substring(0, endIdx))
+                if (prefixNorm == matchedPrefix) {
+                    return raw.substring(endIdx).trim()
+                }
+                if (prefixNorm.length > matchedPrefix.length) {
+                    return ""
+                }
+            }
+            return ""
+        }
 
         /**
          * Decide whether speech recognition should prefer on-device offline recognition.
