@@ -23,6 +23,7 @@ enum class ConversationTimer {
     TAIL_GUARD,
     SPEAKING_SAFETY,
     IDLE_TIMEOUT,
+    SEND_BUFFER,
 }
 
 /** User-visible message keys mapped to localized string resources by the UI layer. */
@@ -120,6 +121,10 @@ class ConversationMachine(
         /** Active-mode idle timeout; firing deactivates the wake gate back to standby (never turns OFF). */
         val idleTimeoutMs: Long = 120_000L,
         val wakeConfirmFallbackMs: Long = 3_000L,
+        /** Wait duration after a recognized fragment before flushing merged utterance text. */
+        val sendBufferMs: Long = 5_000L,
+        /** Maximum buffer hold duration before force-flushing on the next arriving fragment. */
+        val sendBufferForceFlushMs: Long = 30_000L,
         val maxConsecutiveErrors: Int = 5,
         val minTranscriptLength: Int = 2,
         val echoWindowMs: Long = 5_000L,
@@ -135,6 +140,8 @@ class ConversationMachine(
         val lastSpokenUtterances: List<String> = emptyList(),
         val echoWindowStartMs: Long? = null,
         val activated: Boolean = false,
+        val pendingText: String = "",
+        val pendingSinceMs: Long? = null,
     )
 
     /** Result of matching a wake-word prefix against recognition candidates. */
@@ -227,6 +234,8 @@ class ConversationMachine(
                     lastSpokenUtterances = emptyList(),
                     echoWindowStartMs = null,
                     activated = false,
+                    pendingText = "",
+                    pendingSinceMs = null,
                 )
                 val effects = buildList {
                     add(ConversationEffect.CancelRecognizer)
@@ -280,7 +289,12 @@ class ConversationMachine(
 
                 is ConversationEvent.IdleTimeout -> {
                     if (prevState != ConversationState.OFF && current.activated) {
-                        transition(current.copy(activated = false), emptyList())
+                        val next = current.copy(
+                            activated = false,
+                            pendingText = "",
+                            pendingSinceMs = null,
+                        )
+                        transition(next, listOf(ConversationEffect.CancelTimer(ConversationTimer.SEND_BUFFER)))
                     } else {
                         transition(current, emptyList())
                     }
@@ -294,6 +308,8 @@ class ConversationMachine(
                             state = ConversationState.SUSPENDED,
                             activeUtteranceId = null,
                             inTailGuard = false,
+                            pendingText = "",
+                            pendingSinceMs = null,
                         )
                         transition(
                             next,
@@ -382,25 +398,39 @@ class ConversationMachine(
                                     ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
                                 ),
                             )
-                        } else if (wakeMatch.remainder.isNotEmpty() &&
-                            shouldAcceptTranscript(wakeMatch.remainder, current, nowMs, config)
-                        ) {
-                            val next = current.copy(
-                                state = ConversationState.SENDING,
-                                activated = true,
-                                consecutiveErrors = 0,
-                                networkErrorStreak = 0,
-                            )
-                            transition(
-                                next,
-                                listOf(
-                                    ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
-                                    ConversationEffect.CancelRecognizer,
-                                    ConversationEffect.SetAvatar(AvatarState.THINKING),
-                                    ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, config.idleTimeoutMs),
-                                    ConversationEffect.Send(wakeMatch.remainder),
-                                ),
-                            )
+                        } else if (normalizeText(wakeMatch.remainder).isNotEmpty()) {
+                            if (isStopCommand(wakeMatch.remainder)) {
+                                // Stop word in wake remainder: never buffer, send, or activate; quiet restart in gated standby.
+                                val next = current.copy(state = ConversationState.STANDBY)
+                                transition(
+                                    next,
+                                    listOf(
+                                        ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                                        ConversationEffect.CancelRecognizer,
+                                        ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
+                                    ),
+                                )
+                            } else {
+                                // Wake + content: buffer remainder and defer shouldAcceptTranscript until flush.
+                                val bufferedRemainder = appendPendingFragment("", wakeMatch.remainder)
+                                val next = current.copy(
+                                    state = ConversationState.STANDBY,
+                                    activated = true,
+                                    pendingText = bufferedRemainder,
+                                    pendingSinceMs = nowMs,
+                                )
+                                transition(
+                                    next,
+                                    listOf(
+                                        ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                                        ConversationEffect.CancelRecognizer,
+                                        ConversationEffect.SetAvatar(AvatarState.LISTENING),
+                                        ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
+                                        ConversationEffect.Schedule(ConversationTimer.SEND_BUFFER, config.sendBufferMs),
+                                        ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, config.idleTimeoutMs),
+                                    ),
+                                )
+                            }
                         } else {
                             val next = current.copy(
                                 state = ConversationState.STANDBY,
@@ -419,13 +449,16 @@ class ConversationMachine(
                             )
                         }
                     } else {
-                        val primaryText = event.candidates.firstOrNull().orEmpty()
-                        if (isStopCommand(primaryText)) {
+                        val fragment = event.candidates.firstOrNull().orEmpty().trim()
+                        if (isStopCommand(fragment)) {
+                            // Stop words execute immediately without waiting for SEND_BUFFER, discarding any pending buffer.
                             val next = current.copy(
                                 state = ConversationState.STANDBY,
                                 activated = false,
                                 consecutiveErrors = 0,
                                 networkErrorStreak = 0,
+                                pendingText = "",
+                                pendingSinceMs = null,
                             )
                             transition(
                                 next,
@@ -433,29 +466,14 @@ class ConversationMachine(
                                     ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
                                     ConversationEffect.CancelRecognizer,
                                     ConversationEffect.CancelTimer(ConversationTimer.IDLE_TIMEOUT),
+                                    ConversationEffect.CancelTimer(ConversationTimer.SEND_BUFFER),
                                     ConversationEffect.SetAvatar(AvatarState.LISTENING),
                                     ConversationEffect.ShowMessage(ConversationMessage.STOPPED_BY_VOICE),
                                     ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
                                 ),
                             )
-                        } else if (shouldAcceptTranscript(primaryText, current, nowMs, config)) {
-                            val next = current.copy(
-                                state = ConversationState.SENDING,
-                                consecutiveErrors = 0,
-                                networkErrorStreak = 0,
-                            )
-                            transition(
-                                next,
-                                listOf(
-                                    ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
-                                    ConversationEffect.CancelRecognizer,
-                                    ConversationEffect.SetAvatar(AvatarState.THINKING),
-                                    ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, config.idleTimeoutMs),
-                                    ConversationEffect.Send(primaryText.trim()),
-                                ),
-                            )
-                        } else {
-                            // Empty, too short, or self-speech echo: restart quietly without incrementing error count.
+                        } else if (fragment.isEmpty()) {
+                            // Empty result: restart quietly without disturbing any buffered fragment or SEND_BUFFER.
                             val next = current.copy(state = ConversationState.STANDBY)
                             transition(
                                 next,
@@ -465,6 +483,34 @@ class ConversationMachine(
                                     ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
                                 ),
                             )
+                        } else {
+                            val sinceMs = if (current.pendingText.isEmpty()) nowMs else (current.pendingSinceMs ?: nowMs)
+                            val mergedPending = appendPendingFragment(current.pendingText, fragment)
+                            if (shouldForceFlushBuffer(sinceMs, nowMs, config)) {
+                                flushPendingBuffer(
+                                    current = current,
+                                    mergedText = mergedPending,
+                                    pendingSinceMs = sinceMs,
+                                    nowMs = nowMs,
+                                    config = config,
+                                    transition = { next, effects, err -> transition(next, effects, err) },
+                                )
+                            } else {
+                                val next = current.copy(
+                                    state = ConversationState.STANDBY,
+                                    pendingText = mergedPending,
+                                    pendingSinceMs = sinceMs,
+                                )
+                                transition(
+                                    next,
+                                    listOf(
+                                        ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                                        ConversationEffect.CancelRecognizer,
+                                        ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
+                                        ConversationEffect.Schedule(ConversationTimer.SEND_BUFFER, config.sendBufferMs),
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -566,6 +612,8 @@ class ConversationMachine(
                                 inTailGuard = false,
                                 lastSpokenUtterances = spoken,
                                 echoWindowStartMs = null,
+                                pendingText = "",
+                                pendingSinceMs = null,
                             )
                             transition(
                                 next,
@@ -574,6 +622,7 @@ class ConversationMachine(
                                     ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
                                     ConversationEffect.CancelTimer(ConversationTimer.REPLY_TIMEOUT),
                                     ConversationEffect.CancelTimer(ConversationTimer.TAIL_GUARD),
+                                    ConversationEffect.CancelTimer(ConversationTimer.SEND_BUFFER),
                                     ConversationEffect.CancelRecognizer,
                                     ConversationEffect.SetAvatar(AvatarState.SPEAKING),
                                     ConversationEffect.Schedule(ConversationTimer.SPEAKING_SAFETY, config.speakingSafetyMs),
@@ -630,7 +679,34 @@ class ConversationMachine(
             return when (timer) {
                 ConversationTimer.IDLE_TIMEOUT -> {
                     if (current.state != ConversationState.OFF && current.activated) {
-                        transition(current.copy(activated = false), emptyList(), null)
+                        val next = current.copy(
+                            activated = false,
+                            pendingText = "",
+                            pendingSinceMs = null,
+                        )
+                        transition(
+                            next,
+                            listOf(ConversationEffect.CancelTimer(ConversationTimer.SEND_BUFFER)),
+                            null,
+                        )
+                    } else {
+                        transition(current, emptyList(), null)
+                    }
+                }
+
+                ConversationTimer.SEND_BUFFER -> {
+                    val canFlushState = current.state == ConversationState.STANDBY ||
+                        current.state == ConversationState.LISTENING ||
+                        current.state == ConversationState.RECOVERING
+                    if (canFlushState && current.pendingText.isNotEmpty()) {
+                        flushPendingBuffer(
+                            current = current,
+                            mergedText = current.pendingText,
+                            pendingSinceMs = current.pendingSinceMs,
+                            nowMs = nowMs,
+                            config = config,
+                            transition = transition,
+                        )
                     } else {
                         transition(current, emptyList(), null)
                     }
@@ -729,6 +805,58 @@ class ConversationMachine(
             }
         }
 
+        private fun flushPendingBuffer(
+            current: Snapshot,
+            mergedText: String,
+            pendingSinceMs: Long?,
+            nowMs: Long,
+            config: Config,
+            transition: (Snapshot, List<ConversationEffect>, Int?) -> Pair<Snapshot, StepResult>,
+        ): Pair<Snapshot, StepResult> {
+            val merged = mergedText.trim()
+            val transcriptTimeMs = pendingSinceMs ?: nowMs
+            return if (shouldAcceptTranscript(merged, current, transcriptTimeMs, config)) {
+                val next = current.copy(
+                    state = ConversationState.SENDING,
+                    consecutiveErrors = 0,
+                    networkErrorStreak = 0,
+                    pendingText = "",
+                    pendingSinceMs = null,
+                )
+                transition(
+                    next,
+                    listOf(
+                        ConversationEffect.CancelTimer(ConversationTimer.START),
+                        ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                        ConversationEffect.CancelTimer(ConversationTimer.SEND_BUFFER),
+                        ConversationEffect.CancelRecognizer,
+                        ConversationEffect.SetAvatar(AvatarState.THINKING),
+                        ConversationEffect.Schedule(ConversationTimer.IDLE_TIMEOUT, config.idleTimeoutMs),
+                        ConversationEffect.Send(merged),
+                    ),
+                    null,
+                )
+            } else {
+                // Empty, too short, or self-speech echo: clear buffer and restart quietly, keeping activated.
+                val next = current.copy(
+                    state = ConversationState.STANDBY,
+                    pendingText = "",
+                    pendingSinceMs = null,
+                )
+                transition(
+                    next,
+                    listOf(
+                        ConversationEffect.CancelTimer(ConversationTimer.READY_WATCHDOG),
+                        ConversationEffect.CancelTimer(ConversationTimer.SEND_BUFFER),
+                        ConversationEffect.CancelRecognizer,
+                        ConversationEffect.SetAvatar(AvatarState.LISTENING),
+                        ConversationEffect.Schedule(ConversationTimer.START, config.silenceRestartDelayMs),
+                    ),
+                    null,
+                )
+            }
+        }
+
         private fun handleTtsFinished(
             current: Snapshot,
             id: String,
@@ -750,6 +878,28 @@ class ConversationMachine(
                 null,
             )
         }
+
+        /**
+         * Concatenate a newly recognized speech fragment onto the buffered pending text.
+         * Trims fragments and joins without a separator (Japanese-first assumption).
+         * Blank fragments leave the existing buffer unchanged.
+         */
+        fun appendPendingFragment(existing: String, fragment: String): String {
+            val base = existing.trim()
+            val addition = fragment.trim()
+            if (addition.isEmpty()) return base
+            return base + addition
+        }
+
+        /**
+         * Returns true when buffered fragments have been held for at least
+         * [Config.sendBufferForceFlushMs] and should be flushed immediately.
+         */
+        fun shouldForceFlushBuffer(
+            pendingSinceMs: Long?,
+            nowMs: Long,
+            config: Config = Config(),
+        ): Boolean = pendingSinceMs != null && (nowMs - pendingSinceMs) >= config.sendBufferForceFlushMs
 
         /** Exponential backoff: 1s -> 2s -> 4s -> 8s -> 16s -> 30s (capped). */
         fun networkBackoffMs(streak: Int, config: Config = Config()): Long {
