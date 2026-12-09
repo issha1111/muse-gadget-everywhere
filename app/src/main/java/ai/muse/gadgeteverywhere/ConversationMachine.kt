@@ -37,6 +37,7 @@ enum class ConversationMessage {
     TOO_MANY_ERRORS,
     IDLE_TIMEOUT,
     STOPPED_BY_VOICE,
+    OFFLINE_UNAVAILABLE,
 }
 
 /**
@@ -676,6 +677,40 @@ class ConversationMachine(
          * voice stop commands ("停止", "とめて", "ストップ", "終了"). Partial matches do not match.
          */
         fun isStopCommand(rawText: String): Boolean = normalizeText(rawText) in STOP_COMMANDS
+
+        /**
+         * Decide whether speech recognition should prefer on-device offline recognition.
+         * Prefers online recognition (returns false) only when an active network exists and
+         * reports both NET_CAPABILITY_INTERNET and NET_CAPABILITY_VALIDATED; otherwise returns
+         * true so RecognizerIntent.EXTRA_PREFER_OFFLINE is enabled.
+         */
+        fun shouldPreferOfflineRecognition(
+            hasActiveNetwork: Boolean,
+            hasInternetCapability: Boolean,
+            hasValidatedCapability: Boolean,
+        ): Boolean = !(hasActiveNetwork && hasInternetCapability && hasValidatedCapability)
+
+        /**
+         * When the machine shuts down to [ConversationState.OFF] on a recognizer error while the
+         * current listening session was started with EXTRA_PREFER_OFFLINE, map the generic error
+         * message to [ConversationMessage.OFFLINE_UNAVAILABLE]. Non-error shutdowns, non-OFF
+         * transitions, permission errors, and local send failures are returned unchanged.
+         */
+        fun resolveShutdownMessage(
+            message: ConversationMessage,
+            errorCode: Int?,
+            nextState: ConversationState,
+            preferOffline: Boolean,
+        ): ConversationMessage {
+            if (!preferOffline || nextState != ConversationState.OFF) return message
+            return when (message) {
+                ConversationMessage.TOO_MANY_ERRORS ->
+                    if (errorCode == ConversationErrors.SEND_FAILED) message else ConversationMessage.OFFLINE_UNAVAILABLE
+                ConversationMessage.UNRECOVERABLE_ERROR ->
+                    if (errorCode == ConversationErrors.INSUFFICIENT_PERMISSIONS) message else ConversationMessage.OFFLINE_UNAVAILABLE
+                else -> message
+            }
+        }
 
         /** Check minimum length and 5-second post-TTS self-speech echo filter (DESIGN §3.5). */
         fun shouldAcceptTranscript(

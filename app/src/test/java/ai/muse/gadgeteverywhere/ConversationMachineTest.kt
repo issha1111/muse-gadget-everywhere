@@ -627,4 +627,204 @@ class ConversationMachineTest {
         assertTrue(res.effects.contains(ConversationEffect.ShowMessage(ConversationMessage.STOPPED_BY_VOICE)))
         assertTrue(res.effects.none { it is ConversationEffect.Send })
     }
+
+    // --- Automatic offline speech recognition fallback ---
+
+    @Test
+    fun preferOfflineRecognitionDecisionRequiresActiveValidatedInternet() {
+        // Online ONLY when active network has both INTERNET and VALIDATED capabilities.
+        assertFalse(
+            ConversationMachine.shouldPreferOfflineRecognition(
+                hasActiveNetwork = true,
+                hasInternetCapability = true,
+                hasValidatedCapability = true,
+            ),
+        )
+
+        // All other combinations must prefer offline recognition.
+        val offlineCases = listOf(
+            Triple(true, true, false),
+            Triple(true, false, true),
+            Triple(true, false, false),
+            Triple(false, true, true),
+            Triple(false, true, false),
+            Triple(false, false, true),
+            Triple(false, false, false),
+        )
+        for ((active, internet, validated) in offlineCases) {
+            assertTrue(
+                "Expected preferOffline=true for active=$active, internet=$internet, validated=$validated",
+                ConversationMachine.shouldPreferOfflineRecognition(
+                    hasActiveNetwork = active,
+                    hasInternetCapability = internet,
+                    hasValidatedCapability = validated,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun offlineErrorShutdownMapsRecognizerErrorsToOfflineUnavailable() {
+        // 5 consecutive recognizer errors (including offline/language errors and watchdog) -> OFF.
+        val errorSequences = listOf(
+            listOf(
+                ConversationErrors.NETWORK,
+                ConversationErrors.NETWORK,
+                ConversationErrors.NETWORK,
+                ConversationErrors.NETWORK,
+                ConversationErrors.NETWORK,
+            ),
+            listOf(
+                ConversationErrors.CLIENT,
+                ConversationErrors.CLIENT,
+                ConversationErrors.CLIENT,
+                ConversationErrors.CLIENT,
+                13, // SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE (API 31+)
+            ),
+        )
+        for (sequence in errorSequences) {
+            val machine = ConversationMachine()
+            startToListening(machine)
+            lateinit var lastStep: ConversationMachine.StepResult
+            for ((idx, code) in sequence.withIndex()) {
+                lastStep = machine.onEvent(ConversationEvent.RecognizerError(code))
+                if (idx < sequence.lastIndex) {
+                    assertEquals(ConversationState.RECOVERING, lastStep.state)
+                    machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START))
+                }
+            }
+            assertEquals(ConversationState.OFF, lastStep.state)
+            val msgEffect = lastStep.effects.filterIsInstance<ConversationEffect.ShowMessage>().single()
+            assertEquals(ConversationMessage.TOO_MANY_ERRORS, msgEffect.message)
+            assertEquals(
+                ConversationMessage.OFFLINE_UNAVAILABLE,
+                ConversationMachine.resolveShutdownMessage(
+                    message = msgEffect.message,
+                    errorCode = msgEffect.errorCode,
+                    nextState = lastStep.state,
+                    preferOffline = true,
+                ),
+            )
+            assertEquals(
+                ConversationMessage.TOO_MANY_ERRORS,
+                ConversationMachine.resolveShutdownMessage(
+                    message = msgEffect.message,
+                    errorCode = msgEffect.errorCode,
+                    nextState = lastStep.state,
+                    preferOffline = false,
+                ),
+            )
+        }
+
+        // 5th consecutive error via READY_WATCHDOG in offline mode -> OFFLINE_UNAVAILABLE.
+        val watchdogMachine = ConversationMachine()
+        startToListening(watchdogMachine)
+        repeat(4) {
+            watchdogMachine.onEvent(ConversationEvent.TimerFired(ConversationTimer.READY_WATCHDOG))
+            watchdogMachine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START))
+        }
+        val watchdogStop = watchdogMachine.onEvent(ConversationEvent.TimerFired(ConversationTimer.READY_WATCHDOG))
+        assertEquals(ConversationState.OFF, watchdogStop.state)
+        val watchdogMsg = watchdogStop.effects.filterIsInstance<ConversationEffect.ShowMessage>().single()
+        assertEquals(
+            ConversationMessage.OFFLINE_UNAVAILABLE,
+            ConversationMachine.resolveShutdownMessage(
+                message = watchdogMsg.message,
+                errorCode = watchdogMsg.errorCode,
+                nextState = watchdogStop.state,
+                preferOffline = true,
+            ),
+        )
+
+        // Immediate unrecoverable AUDIO error in offline mode -> OFFLINE_UNAVAILABLE; online keeps UNRECOVERABLE_ERROR.
+        val audioMachine = ConversationMachine()
+        startToListening(audioMachine)
+        val audioStop = audioMachine.onEvent(ConversationEvent.RecognizerError(ConversationErrors.AUDIO))
+        assertEquals(ConversationState.OFF, audioStop.state)
+        val audioMsg = audioStop.effects.filterIsInstance<ConversationEffect.ShowMessage>().single()
+        assertEquals(
+            ConversationMessage.OFFLINE_UNAVAILABLE,
+            ConversationMachine.resolveShutdownMessage(
+                message = audioMsg.message,
+                errorCode = audioMsg.errorCode,
+                nextState = audioStop.state,
+                preferOffline = true,
+            ),
+        )
+        assertEquals(
+            ConversationMessage.UNRECOVERABLE_ERROR,
+            ConversationMachine.resolveShutdownMessage(
+                message = audioMsg.message,
+                errorCode = audioMsg.errorCode,
+                nextState = audioStop.state,
+                preferOffline = false,
+            ),
+        )
+    }
+
+    @Test
+    fun offlineShutdownMessageLeavesNonRecognizerErrorsAndNonOffStatesUnchanged() {
+        // Permission error stays UNRECOVERABLE_ERROR even in offline mode.
+        assertEquals(
+            ConversationMessage.UNRECOVERABLE_ERROR,
+            ConversationMachine.resolveShutdownMessage(
+                message = ConversationMessage.UNRECOVERABLE_ERROR,
+                errorCode = ConversationErrors.INSUFFICIENT_PERMISSIONS,
+                nextState = ConversationState.OFF,
+                preferOffline = true,
+            ),
+        )
+
+        // Local send failure stays TOO_MANY_ERRORS even in offline mode.
+        assertEquals(
+            ConversationMessage.TOO_MANY_ERRORS,
+            ConversationMachine.resolveShutdownMessage(
+                message = ConversationMessage.TOO_MANY_ERRORS,
+                errorCode = ConversationErrors.SEND_FAILED,
+                nextState = ConversationState.OFF,
+                preferOffline = true,
+            ),
+        )
+
+        // Non-error OFF shutdowns and precondition messages stay unchanged.
+        val unchangedMessages = listOf(
+            ConversationMessage.STOPPED_BY_VOICE,
+            ConversationMessage.IDLE_TIMEOUT,
+            ConversationMessage.FORWARDING_OFF,
+            ConversationMessage.PERMISSION_REQUIRED,
+            ConversationMessage.RECOGNIZER_UNAVAILABLE,
+            ConversationMessage.SERVICE_NOT_READY,
+        )
+        for (msg in unchangedMessages) {
+            assertEquals(
+                msg,
+                ConversationMachine.resolveShutdownMessage(
+                    message = msg,
+                    errorCode = null,
+                    nextState = ConversationState.OFF,
+                    preferOffline = true,
+                ),
+            )
+        }
+
+        // Non-OFF transitions never rewrite messages.
+        assertEquals(
+            ConversationMessage.SEND_FAILED,
+            ConversationMachine.resolveShutdownMessage(
+                message = ConversationMessage.SEND_FAILED,
+                errorCode = ConversationErrors.SEND_FAILED,
+                nextState = ConversationState.RECOVERING,
+                preferOffline = true,
+            ),
+        )
+        assertEquals(
+            ConversationMessage.NO_REPLY,
+            ConversationMachine.resolveShutdownMessage(
+                message = ConversationMessage.NO_REPLY,
+                errorCode = null,
+                nextState = ConversationState.STANDBY,
+                preferOffline = true,
+            ),
+        )
+    }
 }

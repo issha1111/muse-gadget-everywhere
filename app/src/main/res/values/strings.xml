@@ -246,6 +246,7 @@
     <string name="conv_msg_too_many_errors">Speech recognition is unstable; conversation mode stopped (error %1$d).</string>
     <string name="conv_msg_idle_timeout">Conversation mode stopped automatically after inactivity.</string>
     <string name="conv_msg_stopped_by_voice">Conversation mode stopped by voice command.</string>
+    <string name="conv_msg_offline_unavailable">Offline speech recognition is unavailable; Japanese language pack may not be installed.</string>
     <string name="conv_msg_start_failed">Could not start conversation service.</string>
     <string name="conv_diag_title">Conversation diagnostics</string>
     <string name="conv_diag_reset">Reset stats</string>

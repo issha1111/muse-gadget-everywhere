@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -56,6 +58,11 @@ class ConversationController(
     } catch (_: Exception) {
         null
     }
+    private val connectivityManager: ConnectivityManager? = try {
+        appContext.getSystemService(ConnectivityManager::class.java)
+    } catch (_: Exception) {
+        null
+    }
 
     private var recognizer: SpeechRecognizer? = null
     private var recognizerGeneration = 0L
@@ -64,6 +71,7 @@ class ConversationController(
     private var released = false
     private var musicMuted = false
     private var savedMusicVolume: Int? = null
+    private var currentSessionPreferOffline = false
 
     private val speechObserver = object : NativeMedia.SpeechObserver {
         override fun onStart(id: String, text: String) {
@@ -185,8 +193,14 @@ class ConversationController(
                     nextUi = nextUi.copy(avatarState = effect.state)
                 }
                 is ConversationEffect.ShowMessage -> {
-                    nextUi = nextUi.copy(
+                    val resolvedMessage = ConversationMachine.resolveShutdownMessage(
                         message = effect.message,
+                        errorCode = effect.errorCode,
+                        nextState = step.state,
+                        preferOffline = currentSessionPreferOffline,
+                    )
+                    nextUi = nextUi.copy(
+                        message = resolvedMessage,
                         messageErrorCode = effect.errorCode,
                         messageSeq = messageSeqCounter.incrementAndGet(),
                     )
@@ -213,11 +227,14 @@ class ConversationController(
         destroyRecognizer()
         stats.recordRestart(nowMs)
         val generation = recognizerGeneration
+        val preferOffline = shouldPreferOfflineRecognition()
+        currentSessionPreferOffline = preferOffline
+        Log.d(TAG, "startRecognizer preferOffline=$preferOffline")
         try {
             val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
             sr.setRecognitionListener(createListener(generation))
             recognizer = sr
-            sr.startListening(buildRecognizerIntent())
+            sr.startListening(buildRecognizerIntent(preferOffline))
         } catch (_: SecurityException) {
             destroyRecognizer()
             mainHandler.post {
@@ -262,7 +279,27 @@ class ConversationController(
         }
     }
 
-    private fun buildRecognizerIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    /**
+     * Check live connectivity via ConnectivityManager at the start of every listening session.
+     * Treats the device as online only when the active network has both NET_CAPABILITY_INTERNET
+     * and NET_CAPABILITY_VALIDATED; otherwise falls back to offline recognition.
+     */
+    private fun shouldPreferOfflineRecognition(): Boolean {
+        val cm = connectivityManager ?: return true
+        return try {
+            val network = cm.activeNetwork
+            val caps = if (network != null) cm.getNetworkCapabilities(network) else null
+            ConversationMachine.shouldPreferOfflineRecognition(
+                hasActiveNetwork = network != null,
+                hasInternetCapability = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true,
+                hasValidatedCapability = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+            )
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun buildRecognizerIntent(preferOffline: Boolean): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
@@ -276,6 +313,9 @@ class ConversationController(
             RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
             SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_MS,
         )
+        if (preferOffline) {
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
     }
 
     private fun createListener(generation: Long): RecognitionListener = object : RecognitionListener {
@@ -436,6 +476,7 @@ class ConversationController(
 
     private fun teardownResources() {
         sendGeneration += 1L
+        currentSessionPreferOffline = false
         destroyRecognizer()
         cancelAllTimers()
         if (NativeMedia.speechObserver === speechObserver) {
