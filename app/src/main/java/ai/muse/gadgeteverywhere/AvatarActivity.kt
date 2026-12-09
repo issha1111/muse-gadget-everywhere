@@ -686,6 +686,7 @@ class AvatarActivity : Activity() {
         ConversationMessage.TOO_MANY_ERRORS ->
             getString(R.string.conv_msg_too_many_errors, errorCode ?: 0)
         ConversationMessage.IDLE_TIMEOUT -> getString(R.string.conv_msg_idle_timeout)
+        ConversationMessage.STOPPED_BY_VOICE -> getString(R.string.conv_msg_stopped_by_voice)
     }
 
     private fun showDiagnosticsDialog() {

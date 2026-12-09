@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -50,12 +51,19 @@ class ConversationController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val machine = ConversationMachine(config)
     private val timers = EnumMap<ConversationTimer, Runnable>(ConversationTimer::class.java)
+    private val audioManager: AudioManager? = try {
+        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    } catch (_: Exception) {
+        null
+    }
 
     private var recognizer: SpeechRecognizer? = null
     private var recognizerGeneration = 0L
     private var sendGeneration = 0L
     private var uiState = UiState()
     private var released = false
+    private var musicMuted = false
+    private var savedMusicVolume: Int? = null
 
     private val speechObserver = object : NativeMedia.SpeechObserver {
         override fun onStart(id: String, text: String) {
@@ -186,6 +194,8 @@ class ConversationController(
             }
         }
 
+        syncMusicMuteForState(step.state)
+
         if (step.state == ConversationState.OFF) {
             teardownResources()
         }
@@ -258,6 +268,14 @@ class ConversationController(
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
+        // Reduce silent-restart frequency; some recognizer implementations ignore these
+        // extras (DESIGN §3.4), so STREAM_MUSIC muting is the primary beep countermeasure.
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, SPEECH_INPUT_MINIMUM_LENGTH_MS)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, SPEECH_INPUT_COMPLETE_SILENCE_MS)
+        putExtra(
+            RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+            SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_MS,
+        )
     }
 
     private fun createListener(generation: Long): RecognitionListener = object : RecognitionListener {
@@ -361,6 +379,61 @@ class ConversationController(
         timers.clear()
     }
 
+    private fun shouldMuteMusicFor(state: ConversationState): Boolean = when (state) {
+        ConversationState.STANDBY,
+        ConversationState.LISTENING,
+        ConversationState.SENDING,
+        ConversationState.AWAITING_REPLY,
+        ConversationState.RECOVERING,
+        -> true
+
+        ConversationState.SPEAKING,
+        ConversationState.SUSPENDED,
+        ConversationState.OFF,
+        -> false
+    }
+
+    private fun syncMusicMuteForState(state: ConversationState) {
+        if (shouldMuteMusicFor(state)) {
+            muteMusicStream()
+        } else {
+            restoreMusicStream()
+        }
+    }
+
+    private fun muteMusicStream() {
+        val am = audioManager ?: return
+        try {
+            val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (!musicMuted) {
+                savedMusicVolume = current
+            }
+            if (!musicMuted || current != 0) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+            }
+            musicMuted = true
+        } catch (_: Exception) {
+            if (!musicMuted) {
+                savedMusicVolume = null
+            }
+            // Ignore OEM AudioManager quirks.
+        }
+    }
+
+    private fun restoreMusicStream() {
+        if (!musicMuted) return
+        val volumeToRestore = savedMusicVolume
+        musicMuted = false
+        savedMusicVolume = null
+        if (volumeToRestore == null) return
+        val am = audioManager ?: return
+        try {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, volumeToRestore, 0)
+        } catch (_: Exception) {
+            // Ignore OEM AudioManager quirks.
+        }
+    }
+
     private fun teardownResources() {
         sendGeneration += 1L
         destroyRecognizer()
@@ -368,6 +441,7 @@ class ConversationController(
         if (NativeMedia.speechObserver === speechObserver) {
             NativeMedia.speechObserver = null
         }
+        restoreMusicStream()
     }
 
     private fun onMain(action: () -> Unit) {
@@ -384,5 +458,8 @@ class ConversationController(
         const val DEFAULT_LANGUAGE_TAG = "ja-JP"
         const val SOURCE_CONVERSATION_MODE = "conversation_mode"
         const val REPLY_HINT_SPEECH_SAY = "speech.say"
+        private const val SPEECH_INPUT_MINIMUM_LENGTH_MS = 15_000L
+        private const val SPEECH_INPUT_COMPLETE_SILENCE_MS = 4_000L
+        private const val SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_MS = 3_000L
     }
 }

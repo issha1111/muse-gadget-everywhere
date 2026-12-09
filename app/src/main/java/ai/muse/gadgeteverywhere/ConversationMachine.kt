@@ -36,6 +36,7 @@ enum class ConversationMessage {
     UNRECOVERABLE_ERROR,
     TOO_MANY_ERRORS,
     IDLE_TIMEOUT,
+    STOPPED_BY_VOICE,
 }
 
 /**
@@ -158,6 +159,7 @@ class ConversationMachine(
 
     companion object {
         private const val MAX_LEVENSHTEIN_CHARS = 512
+        private val STOP_COMMANDS = setOf("停止", "とめて", "ストップ", "終了")
 
         /** Pure state transition function: (snapshot, event, nowMs, config) -> (nextSnapshot, StepResult). */
         fun reduce(
@@ -334,6 +336,8 @@ class ConversationMachine(
                 is ConversationEvent.Results -> {
                     if (prevState != ConversationState.LISTENING) {
                         transition(current, emptyList())
+                    } else if (isStopCommand(event.text)) {
+                        shutdownToOff(message = ConversationMessage.STOPPED_BY_VOICE)
                     } else if (shouldAcceptTranscript(event.text, current, nowMs, config)) {
                         val next = current.copy(
                             state = ConversationState.SENDING,
@@ -666,6 +670,12 @@ class ConversationMachine(
             }
             return sb.toString()
         }
+
+        /**
+         * Returns true iff [normalizeText] of [rawText] exactly matches one of the local
+         * voice stop commands ("停止", "とめて", "ストップ", "終了"). Partial matches do not match.
+         */
+        fun isStopCommand(rawText: String): Boolean = normalizeText(rawText) in STOP_COMMANDS
 
         /** Check minimum length and 5-second post-TTS self-speech echo filter (DESIGN §3.5). */
         fun shouldAcceptTranscript(

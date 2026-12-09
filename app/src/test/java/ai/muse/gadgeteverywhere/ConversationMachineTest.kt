@@ -545,4 +545,86 @@ class ConversationMachineTest {
         val afterWindow = m2.onEvent(ConversationEvent.Results("今日の東京は晴れです"), nowMs = 11_000L)
         assertEquals(ConversationState.SENDING, afterWindow.state)
     }
+
+    // --- Voice stop commands (local OFF without sending to Muse) ---
+
+    @Test
+    fun stopCommandsShutDownLocallyWithoutSendEffect() {
+        val matchingInputs = listOf(
+            "停止",
+            "とめて",
+            "ストップ",
+            "終了",
+            "停止。",
+            " とめて！",
+            "ストップ？",
+            "  終了。 ",
+            "ｽﾄｯﾌﾟ",
+        )
+        for (input in matchingInputs) {
+            assertTrue("Expected stop command match for '$input'", ConversationMachine.isStopCommand(input))
+
+            val machine = ConversationMachine()
+            startToListening(machine, nowMs = 1_000L)
+            // Accumulate a transient error first to confirm counters are reset on shutdown.
+            machine.onEvent(ConversationEvent.RecognizerError(ConversationErrors.CLIENT), nowMs = 1_500L)
+            machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START), nowMs = 2_000L)
+            assertEquals(ConversationState.LISTENING, machine.state)
+            assertEquals(1, machine.consecutiveErrors)
+
+            val res = machine.onEvent(ConversationEvent.Results(input), nowMs = 2_500L)
+            assertEquals("Expected OFF for '$input'", ConversationState.OFF, res.state)
+            assertEquals(0, machine.consecutiveErrors)
+            assertTrue(res.effects.contains(ConversationEffect.CancelRecognizer))
+            assertTrue(res.effects.contains(ConversationEffect.CancelTimers))
+            assertTrue(res.effects.contains(ConversationEffect.SetAvatar(AvatarState.IDLE)))
+            assertTrue(res.effects.contains(ConversationEffect.ShowMessage(ConversationMessage.STOPPED_BY_VOICE)))
+            assertTrue(
+                "Stop command '$input' must never emit Send",
+                res.effects.none { it is ConversationEffect.Send },
+            )
+        }
+    }
+
+    @Test
+    fun partialStopCommandPhrasesAreNotStoppedAndFollowNormalSendPath() {
+        val nonMatchingInputs = listOf(
+            "停止して",
+            "音楽を停止",
+            "音楽を停止して",
+            "終了します",
+        )
+        for (input in nonMatchingInputs) {
+            assertFalse("Expected non-match for '$input'", ConversationMachine.isStopCommand(input))
+
+            val machine = ConversationMachine()
+            startToListening(machine, nowMs = 1_000L)
+            val res = machine.onEvent(ConversationEvent.Results(input), nowMs = 2_000L)
+            assertEquals("Expected SENDING for '$input'", ConversationState.SENDING, res.state)
+            assertTrue(res.effects.contains(ConversationEffect.CancelRecognizer))
+            assertTrue(res.effects.contains(ConversationEffect.SetAvatar(AvatarState.THINKING)))
+            assertTrue(res.effects.contains(ConversationEffect.Send(input)))
+            assertTrue(
+                "Partial phrase '$input' must not show STOPPED_BY_VOICE",
+                res.effects.none { it == ConversationEffect.ShowMessage(ConversationMessage.STOPPED_BY_VOICE) },
+            )
+        }
+    }
+
+    @Test
+    fun stopCommandIsCheckedBeforeEchoFilter() {
+        val machine = ConversationMachine()
+        startToListening(machine, nowMs = 1_000L)
+        machine.onEvent(ConversationEvent.TtsStart("u1", "停止と言ってください。"), nowMs = 2_000L)
+        machine.onEvent(ConversationEvent.TtsDone("u1"), nowMs = 4_000L)
+        machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.TAIL_GUARD), nowMs = 4_800L)
+        machine.onEvent(ConversationEvent.TimerFired(ConversationTimer.START), nowMs = 4_800L)
+        assertEquals(ConversationState.LISTENING, machine.state)
+
+        // Even within the 5-second post-TTS echo window, an exact stop command stops locally.
+        val res = machine.onEvent(ConversationEvent.Results("停止。"), nowMs = 5_500L)
+        assertEquals(ConversationState.OFF, res.state)
+        assertTrue(res.effects.contains(ConversationEffect.ShowMessage(ConversationMessage.STOPPED_BY_VOICE)))
+        assertTrue(res.effects.none { it is ConversationEffect.Send })
+    }
 }
