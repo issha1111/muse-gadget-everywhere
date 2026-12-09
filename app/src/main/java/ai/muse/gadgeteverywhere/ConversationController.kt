@@ -480,32 +480,58 @@ class ConversationController(
 
     private fun startThinkingSound() {
         if (thinkingPlayer != null) return
-        var player: MediaPlayer? = null
-        try {
-            val afd = appContext.resources.openRawResourceFd(R.raw.thinking_chime) ?: return
-            val mp = afd.use { descriptor ->
-                MediaPlayer().also { created ->
-                    player = created
-                    created.setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build(),
-                    )
-                    created.setDataSource(descriptor.fileDescriptor, descriptor.startOffset, descriptor.length)
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        var lastError: Exception? = null
+        for (attempt in 1..THINKING_SOUND_MAX_ATTEMPTS) {
+            var player: MediaPlayer? = null
+            try {
+                val mp: MediaPlayer? = MediaPlayer.create(appContext, R.raw.thinking_chime)
+                if (mp == null) {
+                    lastError = null
+                    Log.w(TAG, "thinking sound create returned null (attempt $attempt/$THINKING_SOUND_MAX_ATTEMPTS)")
+                    continue
+                }
+                player = mp
+                mp.setAudioAttributes(attrs)
+                mp.isLooping = true
+                mp.setOnErrorListener { erroredPlayer, what, extra ->
+                    Log.w(TAG, "thinking sound playback error: what=$what extra=$extra")
+                    if (thinkingPlayer === erroredPlayer) {
+                        thinkingPlayer = null
+                    }
+                    try {
+                        erroredPlayer.release()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "thinking sound release failed after error", e)
+                    }
+                    true
+                }
+                thinkingPlayer = mp
+                mp.start()
+                if (thinkingPlayer === mp) {
+                    Log.d(TAG, "thinking sound started")
+                    return
+                }
+                lastError = null
+                Log.w(TAG, "thinking sound aborted during start (attempt $attempt/$THINKING_SOUND_MAX_ATTEMPTS)")
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "thinking sound start failed (attempt $attempt/$THINKING_SOUND_MAX_ATTEMPTS)", e)
+                thinkingPlayer = null
+                try {
+                    player?.release()
+                } catch (releaseErr: Exception) {
+                    Log.w(TAG, "thinking sound release failed after start error", releaseErr)
                 }
             }
-            mp.isLooping = true
-            mp.prepare()
-            mp.start()
-            thinkingPlayer = mp
-        } catch (_: Exception) {
-            try {
-                player?.release()
-            } catch (_: Exception) {
-                // Ignore release errors after failed MediaPlayer startup.
-            }
-            thinkingPlayer = null
+        }
+        if (lastError != null) {
+            Log.e(TAG, "thinking sound failed after $THINKING_SOUND_MAX_ATTEMPTS attempts", lastError)
+        } else {
+            Log.e(TAG, "thinking sound failed after $THINKING_SOUND_MAX_ATTEMPTS attempts: player unavailable")
         }
     }
 
@@ -516,14 +542,15 @@ class ConversationController(
             if (player.isPlaying) {
                 player.stop()
             }
-        } catch (_: Exception) {
-            // Ignore stop errors if player is already stopped or in an error state.
+        } catch (e: Exception) {
+            Log.w(TAG, "thinking sound stop failed", e)
         }
         try {
             player.release()
-        } catch (_: Exception) {
-            // Ignore release errors on teardown.
+        } catch (e: Exception) {
+            Log.w(TAG, "thinking sound release failed", e)
         }
+        Log.d(TAG, "thinking sound stopped")
     }
 
     private fun muteBeepStreams() {
@@ -581,6 +608,7 @@ class ConversationController(
         const val SOURCE_CONVERSATION_MODE = "conversation_mode"
         const val REPLY_HINT_SPEECH_SAY = "speech.say"
         private const val WAKE_CONFIRMATION_TEXT = "はい"
+        private const val THINKING_SOUND_MAX_ATTEMPTS = 2
         private const val SPEECH_INPUT_MINIMUM_LENGTH_MS = 15_000L
         private const val SPEECH_INPUT_COMPLETE_SILENCE_MS = 4_000L
         private const val SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_MS = 3_000L

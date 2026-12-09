@@ -101,8 +101,8 @@ class AvatarActivity : Activity() {
     private val overlayAnimator = object : Runnable {
         override fun run() {
             if (!resumed) return
-            when (conversationUi.state) {
-                ConversationState.SENDING, ConversationState.AWAITING_REPLY -> {
+            when (conversationBadgeFor(conversationUi.state, conversationUi.activated)) {
+                ConversationBadge.SENDING -> {
                     val dots = when (animationStep % 3) {
                         0 -> R.string.conv_thinking_1
                         1 -> R.string.conv_thinking_2
@@ -113,7 +113,7 @@ class AvatarActivity : Activity() {
                     handler.postDelayed(this, 400L)
                 }
 
-                ConversationState.SPEAKING -> {
+                ConversationBadge.SPEAKING -> {
                     val scales = SPEAKING_PULSE_FRAMES[animationStep % SPEAKING_PULSE_FRAMES.size]
                     for (i in pulseBars.indices) {
                         pulseBars[i].scaleY = scales[i]
@@ -610,38 +610,50 @@ class AvatarActivity : Activity() {
         }
 
         // State-specific overlay badge (§3.7).
-        when (ui.state) {
-            ConversationState.STANDBY, ConversationState.LISTENING -> {
+        when (conversationBadgeFor(ui.state, ui.activated)) {
+            ConversationBadge.STANDBY -> {
                 overlayBadge.visibility = View.VISIBLE
                 overlayWarningDot.visibility = View.GONE
                 overlayPulseRow.visibility = View.GONE
-                overlayText.setText(
-                    if (ui.activated) R.string.conv_state_listening else R.string.conv_state_standby_waiting,
-                )
+                overlayText.setText(R.string.conv_state_standby_waiting)
             }
 
-            ConversationState.RECOVERING -> {
+            ConversationBadge.LISTENING -> {
+                overlayBadge.visibility = View.VISIBLE
+                overlayWarningDot.visibility = View.GONE
+                overlayPulseRow.visibility = View.GONE
+                overlayText.setText(R.string.conv_state_listening)
+            }
+
+            ConversationBadge.RECOVERING -> {
                 overlayBadge.visibility = View.VISIBLE
                 overlayWarningDot.visibility = View.VISIBLE
                 overlayPulseRow.visibility = View.GONE
                 overlayText.setText(R.string.conv_state_recovering)
             }
 
-            ConversationState.SENDING, ConversationState.AWAITING_REPLY -> {
+            ConversationBadge.SENDING -> {
                 overlayBadge.visibility = View.VISIBLE
                 overlayWarningDot.visibility = View.GONE
                 overlayPulseRow.visibility = View.GONE
                 if (stateChanged) overlayText.setText(R.string.conv_thinking_1)
             }
 
-            ConversationState.SPEAKING -> {
+            ConversationBadge.THINKING -> {
+                overlayBadge.visibility = View.VISIBLE
+                overlayWarningDot.visibility = View.GONE
+                overlayPulseRow.visibility = View.GONE
+                overlayText.setText(R.string.conv_state_thinking)
+            }
+
+            ConversationBadge.SPEAKING -> {
                 overlayBadge.visibility = View.VISIBLE
                 overlayWarningDot.visibility = View.GONE
                 overlayPulseRow.visibility = View.VISIBLE
                 overlayText.setText(R.string.conv_state_speaking)
             }
 
-            else -> {
+            ConversationBadge.HIDDEN, ConversationBadge.SUSPENDED -> {
                 overlayBadge.visibility = View.GONE
             }
         }
@@ -677,10 +689,8 @@ class AvatarActivity : Activity() {
     private fun syncOverlayAnimation() {
         handler.removeCallbacks(overlayAnimator)
         if (!resumed) return
-        if (conversationUi.state == ConversationState.SENDING ||
-            conversationUi.state == ConversationState.AWAITING_REPLY ||
-            conversationUi.state == ConversationState.SPEAKING
-        ) {
+        val badge = conversationBadgeFor(conversationUi.state, conversationUi.activated)
+        if (badge == ConversationBadge.SENDING || badge == ConversationBadge.SPEAKING) {
             animationStep = 0
             handler.post(overlayAnimator)
         }
